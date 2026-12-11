@@ -45,11 +45,14 @@ export async function GET(
       v.manufacturer,
       v.batch_lot_number,
       v.dosage_info,
-      v.next_due_date
+      v.next_due_date,
+      a.chief_complaint as appt_chief_complaint,
+      a.service_type as appt_service_type
     FROM medical_records m
     JOIN clinics c ON c.clinic_id = m.clinic_id
     JOIN users u ON u.user_id = m.vet_id
     LEFT JOIN vaccination_ledger v ON v.record_id = m.record_id
+    LEFT JOIN appointments a ON a.appt_id = m.appt_id
     WHERE m.pet_id = ?
   `;
   const params: SqlParam[] = [petId];

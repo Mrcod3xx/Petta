@@ -1,6 +1,10 @@
 import { NextResponse } from 'next/server';
 import { getDb } from '@/lib/db';
 import { getSessionUser, unauthorizedResponse } from '@/lib/auth';
+import {
+  IdentifierServiceError,
+  syncLegacyMicrochipInputInTx,
+} from '@/lib/services/pet-identifiers';
 import { petSchema } from '@/lib/validations';
 import type { Pet } from '@/types';
 
@@ -80,34 +84,48 @@ export async function POST(request: Request) {
       microchip_id,
     } = parsed.data;
 
-    const res = await db.run(
-      `INSERT INTO pets (
-        owner_id, name, species, breed, sex, date_of_birth,
-        current_weight_kg, allergies, microchip_id
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        ownerId,
-        name,
-        species,
-        breed,
-        sex,
-        date_of_birth,
-        current_weight_kg ?? null,
-        allergies || null,
-        microchip_id || null,
-      ]
-    );
+    const createdPetId = await db.transaction(async (tx) => {
+      const res = await tx.run(
+        `INSERT INTO pets (
+          owner_id, name, species, breed, sex, date_of_birth,
+          current_weight_kg, allergies, microchip_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+        [
+          ownerId,
+          name,
+          species,
+          breed,
+          sex,
+          date_of_birth,
+          current_weight_kg ?? null,
+          allergies || null,
+        ]
+      );
+
+      if (microchip_id && microchip_id.trim()) {
+        await syncLegacyMicrochipInputInTx(tx, {
+          petId: res.lastInsertRowid,
+          rawMicrochipInput: microchip_id,
+          actor: user,
+        });
+      }
+
+      return res.lastInsertRowid;
+    });
 
     const created = await db.get<Pet>(
       `SELECT p.*, u.full_name as owner_name, u.phone_number as owner_phone
        FROM pets p
        JOIN users u ON u.user_id = p.owner_id
        WHERE p.pet_id = ?`,
-      [res.lastInsertRowid]
+      [createdPetId]
     );
 
     return NextResponse.json(created, { status: 201 });
   } catch (error) {
+    if (error instanceof IdentifierServiceError) {
+      return NextResponse.json({ message: error.message }, { status: error.status });
+    }
     console.error('Create pet error:', error);
     return NextResponse.json({ message: 'Failed to register pet' }, { status: 500 });
   }

@@ -32,7 +32,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
-import { AlertCircle, Plus, CalendarPlus, Search } from 'lucide-react';
+import { AlertCircle, Plus, CalendarPlus, Search, ClipboardList, Sparkles } from 'lucide-react';
 
 interface ClinicQueuePayload {
   appointments: Appointment[];
@@ -62,6 +62,7 @@ export default function ClinicDashboard() {
   const [recordModalOpen, setRecordModalOpen] = useState(false);
   const [recordPet, setRecordPet] = useState<Pet | null>(null);
   const [recordApptId, setRecordApptId] = useState<number | null>(null);
+  const [recordChiefComplaint, setRecordChiefComplaint] = useState<string | null>(null);
 
   // Walk-in Booking modal state
   const [walkinOpen, setWalkinOpen] = useState(false);
@@ -213,6 +214,7 @@ export default function ClinicDashboard() {
     };
     setRecordPet(matched);
     setRecordApptId(appt.appt_id);
+    setRecordChiefComplaint(appt.chief_complaint ?? null);
     setRecordModalOpen(true);
   };
 
@@ -327,6 +329,7 @@ export default function ClinicDashboard() {
             onClick={() => {
               setRecordPet(null);
               setRecordApptId(null);
+              setRecordChiefComplaint(null);
               setRecordModalOpen(true);
             }}
           >
@@ -384,9 +387,28 @@ export default function ClinicDashboard() {
                     <span className="font-medium text-slate-700">{appt.service_type}</span>
                   </p>
                   {appt.chief_complaint && (
-                    <p className="text-[11px] text-slate-500 mt-1">
-                      Note: {appt.chief_complaint}
-                    </p>
+                    <div
+                      className={
+                        appt.chief_complaint.includes('AI Care Assistant')
+                          ? 'mt-2 rounded-lg bg-emerald-50/80 border border-emerald-200 px-2.5 py-2 text-[11px] text-slate-700 max-w-2xl'
+                          : 'mt-2 rounded-lg bg-slate-50 border border-slate-200 px-2.5 py-2 text-[11px] text-slate-600 max-w-2xl'
+                      }
+                    >
+                      <div className="flex items-center gap-1.5 font-semibold text-slate-800 mb-0.5">
+                        {appt.chief_complaint.includes('AI Care Assistant') ? (
+                          <>
+                            <Sparkles className="h-3 w-3 text-emerald-600 shrink-0" />
+                            <span className="text-emerald-800">AI-Synthesized Chief Complaint</span>
+                          </>
+                        ) : (
+                          <>
+                            <ClipboardList className="h-3 w-3 text-slate-500 shrink-0" />
+                            <span>Chief Complaint / Visit Notes</span>
+                          </>
+                        )}
+                      </div>
+                      <p className="leading-relaxed">{appt.chief_complaint}</p>
+                    </div>
                   )}
                 </div>
               </div>
@@ -502,6 +524,7 @@ export default function ClinicDashboard() {
         onOpenChange={setRecordModalOpen}
         defaultPet={recordPet}
         defaultApptId={recordApptId}
+        defaultChiefComplaint={recordChiefComplaint}
         canWrite={isVet}
       />
 

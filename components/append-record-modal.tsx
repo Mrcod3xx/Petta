@@ -23,7 +23,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
-import { AlertCircle, ShieldCheck } from 'lucide-react';
+import { AlertCircle, ClipboardList, ShieldCheck } from 'lucide-react';
 import { cn } from '@/lib/utils';
 
 interface AppendRecordModalProps {
@@ -31,6 +31,7 @@ interface AppendRecordModalProps {
   onOpenChange: (open: boolean) => void;
   defaultPet?: Pet | null;
   defaultApptId?: number | null;
+  defaultChiefComplaint?: string | null;
   canWrite?: boolean;
   onSuccess?: () => void;
 }
@@ -39,6 +40,7 @@ function AppendRecordForm({
   onOpenChange,
   defaultPet = null,
   defaultApptId = null,
+  defaultChiefComplaint = null,
   canWrite = true,
   onSuccess,
 }: Omit<AppendRecordModalProps, 'open'>) {
@@ -139,6 +141,16 @@ function AppendRecordForm({
             : 'Immutable clinical entry written directly to the verified pet ledger.'}
         </DialogDescription>
       </DialogHeader>
+
+      {defaultChiefComplaint && (
+        <div className="p-3 bg-emerald-50/80 border border-emerald-200 rounded-lg text-xs text-slate-700 space-y-1">
+          <div className="flex items-center gap-1.5 font-bold text-emerald-800">
+            <ClipboardList className="h-3.5 w-3.5 text-emerald-600 shrink-0" />
+            <span>Preliminary Intake / Chief Complaint</span>
+          </div>
+          <p className="leading-relaxed">{defaultChiefComplaint}</p>
+        </div>
+      )}
 
       {!canWrite && (
         <div className="p-3 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-900 flex items-start gap-2">
@@ -388,6 +400,7 @@ export function AppendRecordModal({
   onOpenChange,
   defaultPet = null,
   defaultApptId = null,
+  defaultChiefComplaint = null,
   canWrite = true,
   onSuccess,
 }: AppendRecordModalProps) {
@@ -400,6 +413,7 @@ export function AppendRecordModal({
             onOpenChange={onOpenChange}
             defaultPet={defaultPet}
             defaultApptId={defaultApptId}
+            defaultChiefComplaint={defaultChiefComplaint}
             canWrite={canWrite}
             onSuccess={onSuccess}
           />

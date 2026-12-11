@@ -3,6 +3,11 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { Pool } from 'pg';
 import { hashPassword } from '@/lib/password';
+import {
+  assertAllMigrationsApplied,
+  createSqliteMigrationTarget,
+  runMigrations,
+} from '@/lib/migrations/runner';
 import { addDaysFormatted, formatLocalDate, getDayOfWeekFromDate } from '@/lib/slots';
 
 export type SqlParam = string | number | bigint | Uint8Array | null;
@@ -19,6 +24,7 @@ export interface DbExecutor {
 }
 
 export interface DbClient extends DbExecutor {
+  engine?: 'sqlite' | 'postgres';
   transaction<T>(fn: (tx: DbExecutor) => Promise<T>): Promise<T>;
 }
 
@@ -26,6 +32,7 @@ const globalForDb = globalThis as unknown as {
   __pettaSqlite?: DatabaseSync;
   __pettaPgPool?: Pool;
   __pettaInitPromise?: Promise<void>;
+  __pettaSqliteTxChain?: Promise<void>;
 };
 
 function convertPlaceholders(sql: string): string {
@@ -41,21 +48,43 @@ function appendReturningIfInsert(sql: string): string {
   return trimmed;
 }
 
-function extractInsertId(row: Record<string, unknown> | undefined): number {
+const TABLE_PRIMARY_KEY_MAP: Record<string, string> = {
+  clinics: 'clinic_id',
+  users: 'user_id',
+  clinic_schedules: 'schedule_id',
+  pets: 'pet_id',
+  appointments: 'appt_id',
+  medical_records: 'record_id',
+  vaccination_ledger: 'vaccination_id',
+  notifications: 'notification_id',
+  pet_identifiers: 'identifier_id',
+  ai_chat_logs: 'log_id',
+};
+
+export function extractInsertId(
+  row: Record<string, unknown> | undefined,
+  sql?: string
+): number {
   if (!row) return 0;
-  const idKeys = [
-    'clinic_id',
-    'user_id',
-    'schedule_id',
-    'pet_id',
-    'appt_id',
-    'record_id',
-    'vaccination_id',
-    'notification_id',
-  ];
-  for (const k of idKeys) {
-    if (row[k] !== undefined && row[k] !== null) {
-      return Number(row[k]);
+
+  if (sql) {
+    const tblMatch = sql.match(/insert\s+into\s+"?([a-zA-Z0-9_]+)"?/i);
+    if (tblMatch) {
+      const pkCol = TABLE_PRIMARY_KEY_MAP[tblMatch[1].toLowerCase()];
+      if (pkCol && row[pkCol] !== undefined && row[pkCol] !== null) {
+        const num = Number(row[pkCol]);
+        return Number.isFinite(num) ? num : 0;
+      }
+    }
+  }
+
+  // Fallback: first numeric *_id column in table definition order (primary key is always column 1)
+  for (const [key, val] of Object.entries(row)) {
+    if (key.endsWith('_id') && val !== null && val !== undefined) {
+      const num = Number(val);
+      if (Number.isFinite(num)) {
+        return num;
+      }
     }
   }
   return 0;
@@ -499,13 +528,34 @@ async function seedIfEmpty(db: DbExecutor) {
   );
 }
 
+export function resolveSqliteTargetPath(
+  env: Record<string, string | undefined> = process.env
+): string {
+  const trimmed = env.PETTA_SQLITE_PATH?.trim();
+  if (trimmed === ':memory:') {
+    return ':memory:';
+  }
+  if (trimmed) {
+    return trimmed;
+  }
+  return path.join(process.cwd(), 'data', 'petta.db');
+}
+
+export function assertTestEnvironment(
+  env: Record<string, string | undefined> = process.env
+): void {
+  if (env.NODE_ENV !== 'test') {
+    throw new Error('resetDbForTests() is restricted to NODE_ENV=test');
+  }
+}
+
 function getSqliteClient(): DbClient {
   if (!globalForDb.__pettaSqlite) {
-    const dataDir = path.join(process.cwd(), 'data');
-    if (!fs.existsSync(dataDir)) {
-      fs.mkdirSync(dataDir, { recursive: true });
+    const dbTarget = resolveSqliteTargetPath();
+    if (dbTarget !== ':memory:') {
+      fs.mkdirSync(path.dirname(dbTarget), { recursive: true });
     }
-    const sqlite = new DatabaseSync(path.join(dataDir, 'petta.db'));
+    const sqlite = new DatabaseSync(dbTarget);
     sqlite.exec(fs.readFileSync(path.join(process.cwd(), 'db', 'schema.sql'), 'utf8'));
     globalForDb.__pettaSqlite = sqlite;
   }
@@ -528,16 +578,33 @@ function getSqliteClient(): DbClient {
   };
 
   return {
+    engine: 'sqlite',
     ...executor,
     async transaction<T>(fn: (tx: DbExecutor) => Promise<T>): Promise<T> {
-      sqlite.exec('BEGIN IMMEDIATE');
+      const prior = globalForDb.__pettaSqliteTxChain ?? Promise.resolve();
+      let release!: () => void;
+      const current = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      globalForDb.__pettaSqliteTxChain = prior.then(() => current, () => current);
+      await prior;
+
       try {
-        const result = await fn(executor);
-        sqlite.exec('COMMIT');
-        return result;
-      } catch (err) {
-        sqlite.exec('ROLLBACK');
-        throw err;
+        sqlite.exec('BEGIN IMMEDIATE');
+        try {
+          const result = await fn(executor);
+          sqlite.exec('COMMIT');
+          return result;
+        } catch (err) {
+          try {
+            sqlite.exec('ROLLBACK');
+          } catch {
+            // Ignore rollback error if connection closed
+          }
+          throw err;
+        }
+      } finally {
+        release();
       }
     },
   };
@@ -574,7 +641,10 @@ function getPgClient(): DbClient {
       const pgSql = convertPlaceholders(appendReturningIfInsert(sql));
       const res = await queryable.query(pgSql, params);
       return {
-        lastInsertRowid: extractInsertId(res.rows[0] as Record<string, unknown> | undefined),
+        lastInsertRowid: extractInsertId(
+          res.rows[0] as Record<string, unknown> | undefined,
+          pgSql
+        ),
         changes: res.rowCount ?? 0,
       };
     },
@@ -583,6 +653,7 @@ function getPgClient(): DbClient {
   const rootExecutor = makeExecutor(pool);
 
   return {
+    engine: 'postgres',
     ...rootExecutor,
     async transaction<T>(fn: (tx: DbExecutor) => Promise<T>): Promise<T> {
       const client = await pool.connect();
@@ -607,19 +678,47 @@ export async function getDb(): Promise<DbClient> {
 
   if (!globalForDb.__pettaInitPromise) {
     globalForDb.__pettaInitPromise = (async () => {
-      if (isPostgres) {
-        const schemaSql = fs.readFileSync(
-          path.join(process.cwd(), 'db', 'schema.postgres.sql'),
-          'utf8'
-        );
-        await globalForDb.__pettaPgPool!.query(schemaSql);
+      try {
+        if (isPostgres) {
+          // PostgreSQL migrations run explicitly via `npm run db:migrate -- --accept-database-url`
+          // (configured in render.yaml startCommand). Startup fails loudly if any migration is pending.
+          await assertAllMigrationsApplied(client, 'postgres');
+          await client.transaction(async (tx) => {
+            await seedIfEmpty(tx);
+          });
+        } else {
+          // Local dev & test SQLite: seed baseline demo data when empty, then auto-apply numbered
+          // migrations idempotently (backfilling seeded pets into pet_identifiers on first run).
+          await client.transaction(async (tx) => {
+            await seedIfEmpty(tx);
+          });
+          await runMigrations(createSqliteMigrationTarget(globalForDb.__pettaSqlite!));
+        }
+      } catch (err) {
+        globalForDb.__pettaInitPromise = undefined;
+        throw err;
       }
-      await client.transaction(async (tx) => {
-        await seedIfEmpty(tx);
-      });
     })();
   }
 
   await globalForDb.__pettaInitPromise;
   return client;
+}
+
+export async function resetDbForTests(): Promise<void> {
+  assertTestEnvironment(process.env);
+  if (globalForDb.__pettaSqlite) {
+    try {
+      globalForDb.__pettaSqlite.close();
+    } catch {
+      // Ignore already-closed handle
+    }
+    globalForDb.__pettaSqlite = undefined;
+  }
+  if (globalForDb.__pettaPgPool) {
+    await globalForDb.__pettaPgPool.end().catch(() => {});
+    globalForDb.__pettaPgPool = undefined;
+  }
+  globalForDb.__pettaInitPromise = undefined;
+  globalForDb.__pettaSqliteTxChain = undefined;
 }

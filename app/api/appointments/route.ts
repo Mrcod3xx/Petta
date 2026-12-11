@@ -4,7 +4,7 @@ import { getSessionUser, unauthorizedResponse } from '@/lib/auth';
 import { appointmentBookingSchema } from '@/lib/validations';
 import {
   AppointmentConflictError,
-  createTransactionalAppointment,
+  createTransactionalAppointmentWithMeta,
 } from '@/lib/services/appointments';
 
 export async function GET(request: Request) {
@@ -59,7 +59,24 @@ export async function POST(request: Request) {
 
   try {
     const body = await request.json();
-    const parsed = appointmentBookingSchema.safeParse(body);
+    const headerKey = request.headers.get('idempotency-key')?.trim() || undefined;
+    const bodyKey =
+      typeof body?.idempotency_key === 'string'
+        ? body.idempotency_key.trim() || undefined
+        : undefined;
+
+    if (headerKey && bodyKey && headerKey !== bodyKey) {
+      return NextResponse.json(
+        { message: 'Conflicting Idempotency-Key header and body idempotency_key' },
+        { status: 400 }
+      );
+    }
+
+    const effectiveKey = headerKey ?? bodyKey;
+    const parsed = appointmentBookingSchema.safeParse({
+      ...body,
+      ...(effectiveKey !== undefined ? { idempotency_key: effectiveKey } : {}),
+    });
 
     if (!parsed.success) {
       return NextResponse.json(
@@ -68,11 +85,23 @@ export async function POST(request: Request) {
       );
     }
 
-    const created = await createTransactionalAppointment(parsed.data, user);
-    return NextResponse.json(created, { status: 201 });
+    const { appointment, replayed } = await createTransactionalAppointmentWithMeta(
+      parsed.data,
+      user
+    );
+    return NextResponse.json(appointment, {
+      status: replayed ? 200 : 201,
+      headers: replayed ? { 'X-Idempotent-Replay': 'true' } : undefined,
+    });
   } catch (error) {
     if (error instanceof AppointmentConflictError) {
-      return NextResponse.json({ message: error.message }, { status: error.status });
+      return NextResponse.json(
+        {
+          message: error.message,
+          ...(error.code ? { code: error.code } : {}),
+        },
+        { status: error.status }
+      );
     }
     console.error('Create appointment error:', error);
     return NextResponse.json({ message: 'Failed to create appointment' }, { status: 500 });

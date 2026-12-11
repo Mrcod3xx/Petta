@@ -240,8 +240,13 @@ function ClinicalRecordsContent() {
                             <span>Vet: {r.vet_name}</span>
                           </div>
 
-                          {(r.clinical_findings || r.treatment_plan || r.notes) && (
+                          {(r.appt_chief_complaint || r.clinical_findings || r.treatment_plan || r.notes) && (
                             <div className="bg-slate-50 border border-slate-100 rounded-lg p-2.5 text-slate-600 space-y-1">
+                              {r.appt_chief_complaint && (
+                                <p className="text-emerald-800">
+                                  <strong>Intake Chief Complaint:</strong> {r.appt_chief_complaint}
+                                </p>
+                              )}
                               {r.clinical_findings && <p>Findings: {r.clinical_findings}</p>}
                               {r.treatment_plan && <p>Treatment: {r.treatment_plan}</p>}
                               {r.notes && <p>{r.notes}</p>}

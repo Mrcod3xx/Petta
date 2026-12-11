@@ -94,6 +94,12 @@ export const appointmentBookingSchema = z.object({
   schedule_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Valid date (YYYY-MM-DD) is required'),
   time_slot: z.string().regex(/^([01]\d|2[0-3]):([0-5]\d)$/, 'Valid time slot (HH:MM) is required'),
   chief_complaint: z.string().trim().optional(),
+  idempotency_key: z
+    .string()
+    .trim()
+    .min(8, 'Idempotency key must be at least 8 characters')
+    .max(128, 'Idempotency key must be at most 128 characters')
+    .optional(),
 });
 
 export const appointmentRescheduleSchema = z.object({

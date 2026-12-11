@@ -1,6 +1,10 @@
 import { NextResponse } from 'next/server';
 import { getDb } from '@/lib/db';
 import { forbiddenResponse, getSessionUser, unauthorizedResponse } from '@/lib/auth';
+import {
+  IdentifierServiceError,
+  syncLegacyMicrochipInputInTx,
+} from '@/lib/services/pet-identifiers';
 import { petSchema } from '@/lib/validations';
 import type { Pet } from '@/types';
 
@@ -82,23 +86,30 @@ export async function PATCH(
       microchip_id,
     } = parsed.data;
 
-    await db.run(
-      `UPDATE pets
-       SET name = ?, species = ?, breed = ?, sex = ?, date_of_birth = ?,
-           current_weight_kg = ?, allergies = ?, microchip_id = ?
-       WHERE pet_id = ?`,
-      [
-        name,
-        species,
-        breed,
-        sex,
-        date_of_birth,
-        current_weight_kg ?? null,
-        allergies || null,
-        microchip_id || null,
+    await db.transaction(async (tx) => {
+      await tx.run(
+        `UPDATE pets
+         SET name = ?, species = ?, breed = ?, sex = ?, date_of_birth = ?,
+             current_weight_kg = ?, allergies = ?
+         WHERE pet_id = ?`,
+        [
+          name,
+          species,
+          breed,
+          sex,
+          date_of_birth,
+          current_weight_kg ?? null,
+          allergies || null,
+          petId,
+        ]
+      );
+
+      await syncLegacyMicrochipInputInTx(tx, {
         petId,
-      ]
-    );
+        rawMicrochipInput: microchip_id,
+        actor: user,
+      });
+    });
 
     const updated = await db.get<Pet>(
       `SELECT p.*, u.full_name as owner_name, u.phone_number as owner_phone
@@ -110,6 +121,9 @@ export async function PATCH(
 
     return NextResponse.json(updated);
   } catch (error) {
+    if (error instanceof IdentifierServiceError) {
+      return NextResponse.json({ message: error.message }, { status: error.status });
+    }
     console.error('Update pet error:', error);
     return NextResponse.json({ message: 'Failed to update pet profile' }, { status: 500 });
   }
