@@ -52,7 +52,7 @@ interface NormalizedTable {
   columns: NormalizedColumn[];
   foreignKeys: NormalizedForeignKey[];
   indexes: NormalizedIndex[];
-  checkConstraintCount: number;
+  checkConstraints: string[];
 }
 
 type NormalizedDatabaseSchema = Record<string, NormalizedTable>;
@@ -70,14 +70,21 @@ const EXPECTED_SQLITE_APPOINTMENTS_TRIGGERS = [
   'trg_appointments_idempotency_triplet_upd',
 ];
 
+function hasPgSqlState(expectedSqlState: '23505' | '23514') {
+  return (err: unknown): boolean =>
+    Boolean(
+      err &&
+        typeof err === 'object' &&
+        (err as { code?: string }).code === expectedSqlState
+    );
+}
+
 function canonicalizeDefaultLiteral(rawDefault: string | null, colName: string): string | null {
   if (rawDefault === null || rawDefault === undefined) return null;
   let d = String(rawDefault).trim();
   if (!d || /^null$/i.test(d)) return null;
 
-  // Strip Postgres type casts like `'active'::text` or `'{}'::text`
   d = d.replace(/::[a-zA-Z0-9_ ]+$/g, '').trim();
-  // Strip outer parentheses like `(datetime('now'))`
   while (d.startsWith('(') && d.endsWith(')')) {
     d = d.slice(1, -1).trim();
   }
@@ -89,7 +96,6 @@ function canonicalizeDefaultLiteral(rawDefault: string | null, colName: string):
     return 'CURRENT_TIMESTAMP';
   }
 
-  // Strip Postgres sequence nextval default on SERIAL primary keys (SQLite AUTOINCREMENT reports null default)
   if (/^nextval\(/i.test(d)) {
     return null;
   }
@@ -101,15 +107,68 @@ function canonicalizeWherePredicate(rawWhere: string | null): string | null {
   if (!rawWhere) return null;
   let s = rawWhere.trim();
   s = s.replace(/::[a-zA-Z0-9_ ]+/g, '');
-  // Remove redundant outer/inner grouping parens produced by pg_get_expr while preserving tokens
   s = s.replace(/[()]/g, '');
   s = s.replace(/\s+/g, ' ').trim().toLowerCase();
   return s || null;
 }
 
-function countSqliteChecksInTableSql(createTableSql: string): number {
-  const matches = createTableSql.match(/\bCHECK\s*\(/gi);
-  return matches ? matches.length : 0;
+function canonicalizeCheckExpression(rawCheck: string): string {
+  let s = rawCheck.trim();
+  if (/^check\s*\(/i.test(s)) {
+    s = s.replace(/^check\s*/i, '').trim();
+  }
+  // Strip Postgres type casts such as `'active'::text` or `ARRAY[...]::text[]` without consuming ARRAY's closing `]`
+  s = s.replace(/::[a-zA-Z0-9_]+(?:\[\])?/g, '');
+  // Convert Postgres `col = ANY (ARRAY['a', 'b'])` or `col = ANY (ARRAY[0, 1])` into `col in ('a', 'b')`
+  s = s.replace(/=\s*any\s*\(\s*array\[([^\]]+)\]\s*\)/gi, 'in ($1)');
+  // Normalize not-equal operator (`<>` in pg_get_constraintdef vs `!=` in SQLite DDL)
+  s = s.replace(/<>/g, '!=');
+  // Strip grouping parens while preserving every column, operator, and literal token
+  s = s.replace(/[()]/g, ' ');
+  s = s.replace(/\s*,\s*/g, ', ');
+  s = s.replace(/\s+/g, ' ').trim().toLowerCase();
+  return s;
+}
+
+function extractSqliteCheckExpressions(createTableSql: string): string[] {
+  const results: string[] = [];
+  const checkRegex = /\bCHECK\s*\(/gi;
+  let match: RegExpExecArray | null;
+
+  while ((match = checkRegex.exec(createTableSql)) !== null) {
+    const openParenIdx = createTableSql.indexOf('(', match.index);
+    if (openParenIdx < 0) continue;
+    let depth = 0;
+    let inSingleQuote = false;
+    let endIdx = -1;
+
+    for (let i = openParenIdx; i < createTableSql.length; i++) {
+      const ch = createTableSql[i];
+      if (ch === "'") {
+        if (inSingleQuote && createTableSql[i + 1] === "'") {
+          i += 1;
+          continue;
+        }
+        inSingleQuote = !inSingleQuote;
+      } else if (!inSingleQuote) {
+        if (ch === '(') depth += 1;
+        else if (ch === ')') {
+          depth -= 1;
+          if (depth === 0) {
+            endIdx = i;
+            break;
+          }
+        }
+      }
+    }
+
+    if (endIdx > openParenIdx) {
+      const exprBody = createTableSql.slice(openParenIdx + 1, endIdx);
+      results.push(canonicalizeCheckExpression(exprBody));
+    }
+  }
+
+  return results.sort();
 }
 
 function extractSqliteSchema(sqlite: DatabaseSync): NormalizedDatabaseSchema {
@@ -220,7 +279,7 @@ function extractSqliteSchema(sqlite: DatabaseSync): NormalizedDatabaseSchema {
       columns,
       foreignKeys,
       indexes,
-      checkConstraintCount: countSqliteChecksInTableSql(tbl.sql || ''),
+      checkConstraints: extractSqliteCheckExpressions(tbl.sql || ''),
     };
   }
 
@@ -373,8 +432,8 @@ async function extractPostgresSchema(pg: PGlite): Promise<NormalizedDatabaseSche
     }
     indexes.sort((a, b) => a.name.localeCompare(b.name));
 
-    const chkRes = await pg.query<{ conname: string }>(
-      `SELECT c.conname
+    const chkRes = await pg.query<{ conname: string; condef: string }>(
+      `SELECT c.conname, pg_catalog.pg_get_constraintdef(c.oid) AS condef
        FROM pg_catalog.pg_constraint c
        JOIN pg_catalog.pg_class t ON t.oid = c.conrelid
        JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
@@ -383,15 +442,18 @@ async function extractPostgresSchema(pg: PGlite): Promise<NormalizedDatabaseSche
     );
 
     // Exclude ONLY the single explicitly declared cross-engine exemption on `appointments`
-    const countedChecks = chkRes.rows.filter(
-      (r) => !(tablename === 'appointments' && r.conname === EXEMPT_APPOINTMENTS_TRIPLET_PG_CHECK)
-    );
+    const checkConstraints = chkRes.rows
+      .filter(
+        (r) => !(tablename === 'appointments' && r.conname === EXEMPT_APPOINTMENTS_TRIPLET_PG_CHECK)
+      )
+      .map((r) => canonicalizeCheckExpression(r.condef))
+      .sort();
 
     result[tablename] = {
       columns,
       foreignKeys,
       indexes,
-      checkConstraintCount: countedChecks.length,
+      checkConstraints,
     };
   }
 
@@ -432,17 +494,11 @@ async function seedTestBaseDataSqlite(sqlite: DatabaseSync) {
     `INSERT INTO pets (owner_id, name, species, breed, sex, date_of_birth, microchip_id)
      VALUES (?, ?, ?, ?, ?, ?, ?)`
   );
-  // Pet 1 & Pet 3 share the same 15-digit ISO chip under two spellings (hyphenated vs plain) -> both conflict_flagged!
   insertPet.run(1, 'Milo', 'Canine', 'Golden Retriever', 'Male', '2023-01-10', '9851-4100-2934-812');
-  // Pet 2 has unique space-separated 15-digit chip -> active iso_11784_microchip
   insertPet.run(1, 'Luna', 'Feline', 'Siamese', 'Female', '2024-02-15', '985 141 008 812 304');
-  // Pet 3 conflicts with Pet 1 after normalization
   insertPet.run(2, 'Bantay', 'Canine', 'Aspin', 'Male', '2022-06-01', '985141002934812');
-  // Pet 4 has non-15-digit legacy identifier -> active legacy_unclassified
   insertPet.run(2, 'Rocky', 'Canine', 'Shih Tzu', 'Male', '2023-09-20', '  NAGA-TAG-0042  ');
-  // Pet 5 has whitespace-only microchip_id -> skipped
   insertPet.run(2, 'Blanky', 'Feline', 'Puspin', 'Female', '2024-05-01', '   ');
-  // Pet 6 has NULL microchip_id -> ignored
   insertPet.run(2, 'NoChip', 'Canine', 'Aspin', 'Male', '2024-07-01', null);
 }
 
@@ -483,7 +539,6 @@ describe('Milestone 2a: Atomic Migrations, Shared TS Identifier Backfill, Constr
       const pgVer = await pg.query<{ server_version: string }>('SHOW server_version');
       assert.ok(pgVer.rows[0]?.server_version, 'Expected real PostgreSQL server_version from PGlite');
 
-      // 1. Dry-run on completely empty SQLite and Postgres DBs
       const sqliteDry = await runMigrations(createSqliteMigrationTarget(sqlite), { dryRun: true });
       assert.equal(sqliteDry.dryRun, true);
       assert.equal(sqliteDry.bootstrappedBaseSchema, true);
@@ -514,7 +569,6 @@ describe('Milestone 2a: Atomic Migrations, Shared TS Identifier Backfill, Constr
         'Expected --dry-run on empty Postgres DB to leave 0 tables (including no schema_migrations)'
       );
 
-      // 2. Real migration on completely empty SQLite and Postgres DBs
       const sqliteApply = await runMigrations(createSqliteMigrationTarget(sqlite));
       assert.equal(sqliteApply.bootstrappedBaseSchema, true);
       assert.deepEqual(sqliteApply.applied, [MIGRATION_001_VERSION]);
@@ -599,14 +653,13 @@ describe('Milestone 2a: Atomic Migrations, Shared TS Identifier Backfill, Constr
     }
   });
 
-  it('rolls back all DDL, triggers, backfill rows, and version record on mid-backfill fault, then recovers cleanly and skips on 3rd run (SQLite & PostgreSQL)', async () => {
+  it('rolls back all DDL, triggers, backfill rows, and version record on mid-backfill fault, then recovers cleanly and pins persisted rows on BOTH SQLite & PostgreSQL', async () => {
     const sqlite = new DatabaseSync(':memory:');
     const pg = new PGlite();
     try {
       await seedTestBaseDataSqlite(sqlite);
       await seedTestBaseDataPostgres(pg);
 
-      // 1. Inject fault after DDL + 1 inserted pet_identifiers row on SQLite
       await assert.rejects(
         () =>
           runMigrations(createSqliteMigrationTarget(sqlite), {
@@ -634,7 +687,6 @@ describe('Milestone 2a: Atomic Migrations, Shared TS Identifier Backfill, Constr
         .all();
       assert.equal(sqTriggers.length, 0, 'Expected SQLite triggers to roll back');
 
-      // 2. Inject identical mid-backfill fault on real PostgreSQL (PGlite)
       await assert.rejects(
         () =>
           runMigrations(createPgSessionMigrationTarget(pg), {
@@ -661,7 +713,6 @@ describe('Milestone 2a: Atomic Migrations, Shared TS Identifier Backfill, Constr
       );
       assert.equal(pgApptCols.rows.length, 0, 'Expected PostgreSQL ALTER TABLE columns to roll back');
 
-      // 3. Clean recovery run on the EXACT SAME SQLite and PostgreSQL instances
       const sqRecovered = await runMigrations(createSqliteMigrationTarget(sqlite));
       const pgRecovered = await runMigrations(createPgSessionMigrationTarget(pg));
 
@@ -684,19 +735,7 @@ describe('Milestone 2a: Atomic Migrations, Shared TS Identifier Backfill, Constr
         ]);
       }
 
-      // Verify conservative provenance and raw_value preservation in persisted rows
-      const pgRows = await pg.query<{
-        pet_id: number;
-        identifier_type: string;
-        identifier_value: string;
-        raw_value: string;
-        rfid_protocol: string | null;
-        status: string;
-        verification_state: string;
-      }>(`SELECT pet_id, identifier_type, identifier_value, raw_value, rfid_protocol, status, verification_state
-          FROM pet_identifiers ORDER BY pet_id ASC`);
-
-      assert.deepEqual(pgRows.rows, [
+      const expectedPersistedRows = [
         {
           pet_id: 1,
           identifier_type: 'iso_11784_microchip',
@@ -733,9 +772,24 @@ describe('Milestone 2a: Atomic Migrations, Shared TS Identifier Backfill, Constr
           status: 'active',
           verification_state: 'unverified_reported',
         },
-      ]);
+      ];
 
-      // 4. Third run is an idempotent no-op
+      // Pin exact persisted rows on BOTH SQLite and PostgreSQL
+      const sqRows = sqlite
+        .prepare(
+          `SELECT pet_id, identifier_type, identifier_value, raw_value, rfid_protocol, status, verification_state
+           FROM pet_identifiers ORDER BY pet_id ASC`
+        )
+        .all()
+        .map((r) => ({ ...(r as Record<string, unknown>) }));
+      const pgRows = await pg.query(
+        `SELECT pet_id, identifier_type, identifier_value, raw_value, rfid_protocol, status, verification_state
+         FROM pet_identifiers ORDER BY pet_id ASC`
+      );
+
+      assert.deepEqual(sqRows, expectedPersistedRows);
+      assert.deepEqual(pgRows.rows, expectedPersistedRows);
+
       const sqThird = await runMigrations(createSqliteMigrationTarget(sqlite));
       const pgThird = await runMigrations(createPgSessionMigrationTarget(pg));
       assert.deepEqual(sqThird.applied, []);
@@ -748,7 +802,7 @@ describe('Milestone 2a: Atomic Migrations, Shared TS Identifier Backfill, Constr
     }
   });
 
-  it('enforces clinic_legacy_id namespace isolation and all-or-none idempotency triplet invariants at the DB layer (SQLite & PostgreSQL)', async () => {
+  it('enforces clinic_legacy_id namespace isolation and idempotency triplet invariants with exact SQLSTATE (23505/23514), exact SQLite trigger messages, and paired control inserts', async () => {
     const sqlite = new DatabaseSync(':memory:');
     const pg = new PGlite();
     try {
@@ -758,7 +812,7 @@ describe('Milestone 2a: Atomic Migrations, Shared TS Identifier Backfill, Constr
       await runMigrations(createPgSessionMigrationTarget(pg));
 
       // --- A. Clinic Namespace Isolation ---
-      // Clinic 1 and Clinic 2 can both assign clinic_legacy_id '12345' without colliding
+      // 1) Clinic 1 and Clinic 2 can both assign clinic_legacy_id '12345' without colliding
       sqlite
         .prepare(
           `INSERT INTO pet_identifiers (pet_id, identifier_type, issuer_clinic_id, identifier_value, raw_value, status)
@@ -772,56 +826,101 @@ describe('Milestone 2a: Atomic Migrations, Shared TS Identifier Backfill, Constr
                 (2, 'clinic_legacy_id', 2, '12345', '12345', 'active')`
       );
 
-      // Duplicate within Clinic 1 must fail on both engines
-      assert.throws(() =>
-        sqlite
-          .prepare(
+      // Control insert for Pet 3 in Clinic 1 with distinct value '12346' succeeds on both
+      sqlite
+        .prepare(
+          `INSERT INTO pet_identifiers (pet_id, identifier_type, issuer_clinic_id, identifier_value, raw_value, status)
+           VALUES (3, 'clinic_legacy_id', 1, '12346', '12346', 'active')`
+        )
+        .run();
+      await pg.query(
+        `INSERT INTO pet_identifiers (pet_id, identifier_type, issuer_clinic_id, identifier_value, raw_value, status)
+         VALUES (3, 'clinic_legacy_id', 1, '12346', '12346', 'active')`
+      );
+
+      // Duplicate within Clinic 1 ('12345') fails specifically with UNIQUE violation (23505)
+      assert.throws(
+        () =>
+          sqlite
+            .prepare(
+              `INSERT INTO pet_identifiers (pet_id, identifier_type, issuer_clinic_id, identifier_value, raw_value, status)
+               VALUES (3, 'clinic_legacy_id', 1, '12345', '12345', 'active')`
+            )
+            .run(),
+        /UNIQUE constraint failed/i
+      );
+      await assert.rejects(
+        () =>
+          pg.query(
             `INSERT INTO pet_identifiers (pet_id, identifier_type, issuer_clinic_id, identifier_value, raw_value, status)
              VALUES (3, 'clinic_legacy_id', 1, '12345', '12345', 'active')`
-          )
-          .run()
-      );
-      await assert.rejects(() =>
-        pg.query(
-          `INSERT INTO pet_identifiers (pet_id, identifier_type, issuer_clinic_id, identifier_value, raw_value, status)
-           VALUES (3, 'clinic_legacy_id', 1, '12345', '12345', 'active')`
-        )
+          ),
+        hasPgSqlState('23505')
       );
 
-      // clinic_legacy_id with NULL issuer_clinic_id must fail CHECK constraint
-      assert.throws(() =>
-        sqlite
-          .prepare(
-            `INSERT INTO pet_identifiers (pet_id, identifier_type, issuer_clinic_id, identifier_value, raw_value, status)
-             VALUES (3, 'clinic_legacy_id', NULL, '99999', '99999', 'active')`
-          )
-          .run()
-      );
-      await assert.rejects(() =>
-        pg.query(
+      // Control insert: legacy_unclassified with NULL issuer_clinic_id succeeds, whereas clinic_legacy_id with NULL fails CHECK (23514)
+      sqlite
+        .prepare(
           `INSERT INTO pet_identifiers (pet_id, identifier_type, issuer_clinic_id, identifier_value, raw_value, status)
-           VALUES (3, 'clinic_legacy_id', NULL, '99999', '99999', 'active')`
+           VALUES (3, 'legacy_unclassified', NULL, '99999', '99999', 'active')`
         )
+        .run();
+      await pg.query(
+        `INSERT INTO pet_identifiers (pet_id, identifier_type, issuer_clinic_id, identifier_value, raw_value, status)
+         VALUES (3, 'legacy_unclassified', NULL, '99999', '99999', 'active')`
       );
 
-      // Global iso_11784_microchip with non-null issuer_clinic_id must ALSO fail CHECK constraint
-      assert.throws(() =>
-        sqlite
-          .prepare(
-            `INSERT INTO pet_identifiers (pet_id, identifier_type, issuer_clinic_id, identifier_value, raw_value, status)
-             VALUES (3, 'iso_11784_microchip', 1, '985141009999999', '985141009999999', 'active')`
-          )
-          .run()
+      assert.throws(
+        () =>
+          sqlite
+            .prepare(
+              `INSERT INTO pet_identifiers (pet_id, identifier_type, issuer_clinic_id, identifier_value, raw_value, status)
+               VALUES (3, 'clinic_legacy_id', NULL, '99998', '99998', 'active')`
+            )
+            .run(),
+        /CHECK constraint failed/i
       );
-      await assert.rejects(() =>
-        pg.query(
+      await assert.rejects(
+        () =>
+          pg.query(
+            `INSERT INTO pet_identifiers (pet_id, identifier_type, issuer_clinic_id, identifier_value, raw_value, status)
+             VALUES (3, 'clinic_legacy_id', NULL, '99998', '99998', 'active')`
+          ),
+        hasPgSqlState('23514')
+      );
+
+      // Control insert: iso_11784_microchip with NULL issuer_clinic_id succeeds, whereas non-null issuer_clinic_id fails CHECK (23514)
+      sqlite
+        .prepare(
           `INSERT INTO pet_identifiers (pet_id, identifier_type, issuer_clinic_id, identifier_value, raw_value, status)
-           VALUES (3, 'iso_11784_microchip', 1, '985141009999999', '985141009999999', 'active')`
+           VALUES (3, 'iso_11784_microchip', NULL, '985141009999999', '985141009999999', 'active')`
         )
+        .run();
+      await pg.query(
+        `INSERT INTO pet_identifiers (pet_id, identifier_type, issuer_clinic_id, identifier_value, raw_value, status)
+         VALUES (3, 'iso_11784_microchip', NULL, '985141009999999', '985141009999999', 'active')`
+      );
+
+      assert.throws(
+        () =>
+          sqlite
+            .prepare(
+              `INSERT INTO pet_identifiers (pet_id, identifier_type, issuer_clinic_id, identifier_value, raw_value, status)
+               VALUES (3, 'iso_11784_microchip', 1, '985141009999998', '985141009999998', 'active')`
+            )
+            .run(),
+        /CHECK constraint failed/i
+      );
+      await assert.rejects(
+        () =>
+          pg.query(
+            `INSERT INTO pet_identifiers (pet_id, identifier_type, issuer_clinic_id, identifier_value, raw_value, status)
+             VALUES (3, 'iso_11784_microchip', 1, '985141009999998', '985141009999998', 'active')`
+          ),
+        hasPgSqlState('23514')
       );
 
       // --- B. Appointments All-NULL or All-NOT-NULL Triplet Invariant ---
-      // 1) All NULL succeeds + ordinary status update succeeds without tripping trigger
       const sqPlain = sqlite
         .prepare(
           `INSERT INTO appointments (pet_id, owner_id, clinic_id, service_type, schedule_date, time_slot, date_time)
@@ -841,36 +940,43 @@ describe('Milestone 2a: Atomic Migrations, Shared TS Identifier Backfill, Constr
         pgPlain.rows[0].appt_id,
       ]);
 
-      // 2) All 3 populated succeeds, and user-scoped uniqueness allows same key for user 2 but rejects duplicate for user 1
+      // All 3 populated succeeds, user 2 with same key 'idem-1' succeeds, user 1 with distinct key 'idem-2' control succeeds
       sqlite
         .prepare(
           `INSERT INTO appointments (pet_id, owner_id, clinic_id, service_type, schedule_date, time_slot, date_time, booked_by_user_id, idempotency_key, idempotency_payload_hash)
            VALUES (1, 1, 1, 'Checkup', '2026-12-21', '09:00', '2026-12-21T09:00:00', 1, 'idem-1', 'hash-a'),
-                  (3, 2, 1, 'Checkup', '2026-12-21', '10:00', '2026-12-21T10:00:00', 2, 'idem-1', 'hash-b')`
+                  (3, 2, 1, 'Checkup', '2026-12-21', '10:00', '2026-12-21T10:00:00', 2, 'idem-1', 'hash-b'),
+                  (2, 1, 1, 'Checkup', '2026-12-22', '09:00', '2026-12-22T09:00:00', 1, 'idem-2', 'hash-c')`
         )
         .run();
       await pg.query(
         `INSERT INTO appointments (pet_id, owner_id, clinic_id, service_type, schedule_date, time_slot, date_time, booked_by_user_id, idempotency_key, idempotency_payload_hash)
          VALUES (1, 1, 1, 'Checkup', '2026-12-21', '09:00', '2026-12-21T09:00:00', 1, 'idem-1', 'hash-a'),
-                (3, 2, 1, 'Checkup', '2026-12-21', '10:00', '2026-12-21T10:00:00', 2, 'idem-1', 'hash-b')`
+                (3, 2, 1, 'Checkup', '2026-12-21', '10:00', '2026-12-21T10:00:00', 2, 'idem-1', 'hash-b'),
+                (2, 1, 1, 'Checkup', '2026-12-22', '09:00', '2026-12-22T09:00:00', 1, 'idem-2', 'hash-c')`
       );
 
-      assert.throws(() =>
-        sqlite
-          .prepare(
+      // Duplicate (user 1, 'idem-1') fails specifically with UNIQUE violation (23505)
+      assert.throws(
+        () =>
+          sqlite
+            .prepare(
+              `INSERT INTO appointments (pet_id, owner_id, clinic_id, service_type, schedule_date, time_slot, date_time, booked_by_user_id, idempotency_key, idempotency_payload_hash)
+               VALUES (2, 1, 1, 'Checkup', '2026-12-22', '10:00', '2026-12-22T10:00:00', 1, 'idem-1', 'hash-a')`
+            )
+            .run(),
+        /UNIQUE constraint failed/i
+      );
+      await assert.rejects(
+        () =>
+          pg.query(
             `INSERT INTO appointments (pet_id, owner_id, clinic_id, service_type, schedule_date, time_slot, date_time, booked_by_user_id, idempotency_key, idempotency_payload_hash)
-             VALUES (2, 1, 1, 'Checkup', '2026-12-22', '09:00', '2026-12-22T09:00:00', 1, 'idem-1', 'hash-a')`
-          )
-          .run()
-      );
-      await assert.rejects(() =>
-        pg.query(
-          `INSERT INTO appointments (pet_id, owner_id, clinic_id, service_type, schedule_date, time_slot, date_time, booked_by_user_id, idempotency_key, idempotency_payload_hash)
-           VALUES (2, 1, 1, 'Checkup', '2026-12-22', '09:00', '2026-12-22T09:00:00', 1, 'idem-1', 'hash-a')`
-        )
+             VALUES (2, 1, 1, 'Checkup', '2026-12-22', '10:00', '2026-12-22T10:00:00', 1, 'idem-1', 'hash-a')`
+          ),
+        hasPgSqlState('23505')
       );
 
-      // 3) Every one of the 6 partial combinations must be rejected on INSERT and UPDATE on both engines
+      // Every one of the 6 partial combinations must fail with exact SQLite trigger message and Postgres 23514
       const partialTriplets: Array<[number | null, string | null, string | null]> = [
         [1, null, null],
         [null, 'only-key', null],
@@ -889,7 +995,7 @@ describe('Milestone 2a: Atomic Migrations, Shared TS Identifier Backfill, Constr
                  VALUES (1, 1, 1, 'Checkup', '2026-12-23', '11:00', '2026-12-23T11:00:00', ?, ?, ?)`
               )
               .run(u, k, h),
-          /all NULL or all NOT NULL|CONSTRAINT/i
+          /appointments idempotency columns must be all NULL or all NOT NULL/
         );
 
         assert.throws(
@@ -901,24 +1007,28 @@ describe('Milestone 2a: Atomic Migrations, Shared TS Identifier Backfill, Constr
                  WHERE appt_id = ?`
               )
               .run(u, k, h, Number(sqPlain.lastInsertRowid)),
-          /all NULL or all NOT NULL|CONSTRAINT/i
+          /appointments idempotency columns must be all NULL or all NOT NULL/
         );
 
-        await assert.rejects(() =>
-          pg.query(
-            `INSERT INTO appointments (pet_id, owner_id, clinic_id, service_type, schedule_date, time_slot, date_time, booked_by_user_id, idempotency_key, idempotency_payload_hash)
-             VALUES (1, 1, 1, 'Checkup', '2026-12-23', '11:00', '2026-12-23T11:00:00', $1, $2, $3)`,
-            [u, k, h]
-          )
+        await assert.rejects(
+          () =>
+            pg.query(
+              `INSERT INTO appointments (pet_id, owner_id, clinic_id, service_type, schedule_date, time_slot, date_time, booked_by_user_id, idempotency_key, idempotency_payload_hash)
+               VALUES (1, 1, 1, 'Checkup', '2026-12-23', '11:00', '2026-12-23T11:00:00', $1, $2, $3)`,
+              [u, k, h]
+            ),
+          hasPgSqlState('23514')
         );
 
-        await assert.rejects(() =>
-          pg.query(
-            `UPDATE appointments
-             SET booked_by_user_id = $1, idempotency_key = $2, idempotency_payload_hash = $3
-             WHERE appt_id = $4`,
-            [u, k, h, pgPlain.rows[0].appt_id]
-          )
+        await assert.rejects(
+          () =>
+            pg.query(
+              `UPDATE appointments
+               SET booked_by_user_id = $1, idempotency_key = $2, idempotency_payload_hash = $3
+               WHERE appt_id = $4`,
+              [u, k, h, pgPlain.rows[0].appt_id]
+            ),
+          hasPgSqlState('23514')
         );
       }
     } finally {
@@ -982,7 +1092,7 @@ describe('Milestone 2a: Atomic Migrations, Shared TS Identifier Backfill, Constr
     }
   });
 
-  it('verifies 2-stage SQLite vs PostgreSQL schema parity (9 unmigrated base tables + 13 migrated tables) and fails negative anti-triviality mutations', async () => {
+  it('verifies 2-stage SQLite vs PostgreSQL schema parity (including normalized CHECK expressions) and fails content-level anti-triviality mutations', async () => {
     const sqlite = new DatabaseSync(':memory:');
     const pg = new PGlite();
     try {
@@ -999,7 +1109,7 @@ describe('Milestone 2a: Atomic Migrations, Shared TS Identifier Backfill, Constr
         'Expected 100% normalized parity across all 9 unmigrated base tables'
       );
 
-      // Stage 2: Apply Migration 001 and compare all 13 tables
+      // Stage 2: Apply Migration 001 and compare all 13 tables including normalized CHECK expressions
       await runMigrations(createSqliteMigrationTarget(sqlite));
       await runMigrations(createPgSessionMigrationTarget(pg));
 
@@ -1012,7 +1122,6 @@ describe('Milestone 2a: Atomic Migrations, Shared TS Identifier Backfill, Constr
         'Expected 100% normalized parity across all 13 post-migration tables'
       );
 
-      // Explicitly verify both halves of the single declared cross-engine exemption exist
       const sqTriggers = (
         sqlite
           .prepare(
@@ -1031,7 +1140,7 @@ describe('Milestone 2a: Atomic Migrations, Shared TS Identifier Backfill, Constr
       );
       assert.equal(pgApptCheck.rows.length, 1);
 
-      // Stage 3: Negative anti-triviality tests (must detect default literal, predicate, and nullability drift)
+      // Stage 3: Negative anti-triviality tests (default literal, partial predicate, and CHECK expression content)
       const mutatedDefault = structuredClone(pgMigrated);
       const statusCol = mutatedDefault.pet_identifiers.columns.find((c) => c.name === 'status')!;
       assert.equal(statusCol.defaultValue, "'active'");
@@ -1046,9 +1155,22 @@ describe('Milestone 2a: Atomic Migrations, Shared TS Identifier Backfill, Constr
       globalIdx.wherePredicate = null;
       assert.throws(() => assert.deepStrictEqual(sqliteMigrated, mutatedPredicate));
 
-      const mutatedCheckCount = structuredClone(pgMigrated);
-      mutatedCheckCount.pet_identifiers.checkConstraintCount -= 1;
-      assert.throws(() => assert.deepStrictEqual(sqliteMigrated, mutatedCheckCount));
+      // Mutate CHECK expression content WITHOUT changing checkConstraints.length
+      const mutatedCheckContent = structuredClone(pgMigrated);
+      const statusChkIdx = mutatedCheckContent.pet_identifiers.checkConstraints.findIndex((c) =>
+        c.includes("'revoked'")
+      );
+      assert.ok(statusChkIdx >= 0, 'Expected normalized CHECK expression containing revoked');
+      mutatedCheckContent.pet_identifiers.checkConstraints[statusChkIdx] =
+        mutatedCheckContent.pet_identifiers.checkConstraints[statusChkIdx].replace(
+          "'revoked'",
+          "'archived'"
+        );
+      assert.equal(
+        mutatedCheckContent.pet_identifiers.checkConstraints.length,
+        sqliteMigrated.pet_identifiers.checkConstraints.length
+      );
+      assert.throws(() => assert.deepStrictEqual(sqliteMigrated, mutatedCheckContent));
     } finally {
       sqlite.close();
       await pg.close();
