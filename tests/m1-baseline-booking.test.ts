@@ -292,10 +292,10 @@ describe('Milestone 1.1 Baseline: Merged feat/agentic-ai Conversational Booking 
     );
   });
 
-  // NOTE (Config A Characterization Test): Locks in baseline M1 regex guardrail behavior
-  // (`source: 'petta_safety_guardrail'`) before Milestone 3 replaces flat regex matching
-  // with the stateless Clinical Safety & Constraint Governor.
-  it('[Characterization: Config A] enforces auth, baseline emergency guardrail, and offline booking fallback on POST /api/assistant', async () => {
+  // NOTE (Updated deliberately in Milestone 3): Replaces flat M1 regex guardrail
+  // (`source: 'petta_safety_guardrail'`) with the stateless Clinical Safety & Constraint Governor
+  // (`source: 'petta_safety_governor'`).
+  it('[Characterization: M1 -> M3 Governor Transition] enforces auth, deterministic emergency governor, and offline booking fallback on POST /api/assistant', async () => {
     const unauthRes = await assistantPost(
       new Request('http://localhost:3000/api/assistant', {
         method: 'POST',
@@ -328,7 +328,7 @@ describe('Milestone 1.1 Baseline: Merged feat/agentic-ai Conversational Booking 
       reply: string;
     };
     assert.equal(emergencyBody.urgent, true);
-    assert.equal(emergencyBody.source, 'petta_safety_guardrail');
+    assert.equal(emergencyBody.source, 'petta_safety_governor');
 
     const offlineBookingRes = await assistantPost(
       new Request('http://localhost:3000/api/assistant', {

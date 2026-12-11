@@ -1,46 +1,23 @@
 import { NextResponse } from 'next/server';
 import { getDb } from '@/lib/db';
 import { getSessionUser, unauthorizedResponse } from '@/lib/auth';
+import { recordAssistantDecisionLog } from '@/lib/services/ai-audit-log';
 import {
   buildAssistantBookingDraft,
   hasBookingIntent,
   type AssistantHistoryItem,
 } from '@/lib/services/assistant-booking';
+import { extractClinicalSignals } from '@/lib/services/clinical-extractor';
 import { hasActiveCareRelationship } from '@/lib/services/pet-identifiers';
+import {
+  buildDeterministicGovernorReply,
+  evaluateClinicalSafetyGovernor,
+} from '@/lib/services/safety-governor';
 import {
   buildPatientClinicalSnapshot,
   serializeSnapshotForUntrustedPrompt,
 } from '@/lib/services/temporal-ehr';
-import type { AssistantBookingDraft, PatientClinicalSnapshot } from '@/types';
-
-const EMERGENCY_PATTERNS = [
-  /seizure/i,
-  /convulsion/i,
-  /nangingisay/i,
-  /kombulsyon/i,
-  /bumubula.*bibig/i,
-  /hirap\s*huminga/i,
-  /difficulty\s*breathing/i,
-  /not\s*breathing/i,
-  /nakabuka.*bibig/i,
-  /chocolate/i,
-  /xylitol/i,
-  /rat\s*poison/i,
-  /\blason\b/i,
-  /toxin/i,
-  /poison/i,
-  /permethrin/i,
-  /bleeding/i,
-  /dumudugo/i,
-  /suka\s*ng\s*dugo/i,
-  /collapse/i,
-  /unconscious/i,
-  /walang\s*malay/i,
-];
-
-function isEmergencyQuery(text: string): boolean {
-  return EMERGENCY_PATTERNS.some((re) => re.test(text));
-}
+import type { AssistantBookingDraft, GovernorDecision, PatientClinicalSnapshot } from '@/types';
 
 function buildBookingIntroReply(draft: AssistantBookingDraft): string {
   const symptomNote = draft.symptoms_detected
@@ -54,7 +31,43 @@ function buildBookingIntroReply(draft: AssistantBookingDraft): string {
   );
 }
 
+/**
+ * Ensures deterministic contraindication warnings and mandatory clarification prompts
+ * can NEVER be omitted, buried, or erased by untrusted 3B SLM prose.
+ */
+function enforceGovernorNoticesOnSlmReply(
+  slmReply: string,
+  decision: GovernorDecision
+): string {
+  const mandatoryPrefixBlocks: string[] = [];
+
+  if (decision.contraindicationAlerts.length > 0) {
+    mandatoryPrefixBlocks.push(
+      decision.contraindicationAlerts
+        .map(
+          (a) =>
+            `⚠️ [${a.ruleId}] ${a.warningMessage} (Source: ${a.sourceOrganization} — ${a.sourceTitle})`
+        )
+        .join('\n\n')
+    );
+  }
+
+  if (decision.requiresClarificationFirst && decision.clarificationQuestions.length > 0) {
+    mandatoryPrefixBlocks.push(
+      `Before proceeding as routine, please clarify:\n` +
+        decision.clarificationQuestions.map((q, i) => `${i + 1}. ${q}`).join('\n')
+    );
+  }
+
+  if (mandatoryPrefixBlocks.length === 0) {
+    return slmReply;
+  }
+
+  return `${mandatoryPrefixBlocks.join('\n\n')}\n\n---\n\n${slmReply}`;
+}
+
 export async function POST(request: Request) {
+  const startedAt = Date.now();
   const user = await getSessionUser(request);
   if (!user) return unauthorizedResponse();
 
@@ -63,29 +76,31 @@ export async function POST(request: Request) {
     const message = String(body.message || '').trim();
     const petId = body.pet_id ? Number(body.pet_id) : null;
     const rawHistory = Array.isArray(body.history) ? body.history.slice(-8) : [];
-    const history: AssistantHistoryItem[] = rawHistory
-      .filter(
-        (h: unknown): h is AssistantHistoryItem =>
-          Boolean(h) &&
-          typeof h === 'object' &&
-          ((h as AssistantHistoryItem).role === 'user' ||
-            (h as AssistantHistoryItem).role === 'assistant') &&
-          typeof (h as AssistantHistoryItem).content === 'string'
-      );
+    const history: AssistantHistoryItem[] = rawHistory.filter(
+      (h: unknown): h is AssistantHistoryItem =>
+        Boolean(h) &&
+        typeof h === 'object' &&
+        ((h as AssistantHistoryItem).role === 'user' ||
+          (h as AssistantHistoryItem).role === 'assistant') &&
+        typeof (h as AssistantHistoryItem).content === 'string'
+    );
 
     if (!message) {
       return NextResponse.json({ message: 'Message is required' }, { status: 400 });
     }
 
+    const db = await getDb();
     let petContext = '';
     let clinicalSnapshot: PatientClinicalSnapshot | null = null;
+    let authorizedPetId: number | null = null;
+
     if (petId && Number.isInteger(petId) && petId > 0) {
-      const db = await getDb();
       const canReadPet = await hasActiveCareRelationship(db, {
         petId,
         actor: user,
       });
       if (canReadPet) {
+        authorizedPetId = petId;
         clinicalSnapshot = await buildPatientClinicalSnapshot(petId, undefined, db);
         if (clinicalSnapshot) {
           petContext = serializeSnapshotForUntrustedPrompt(clinicalSnapshot);
@@ -93,66 +108,128 @@ export async function POST(request: Request) {
       }
     }
 
-    // 1. Deterministic Safety Guardrail (runs before any LLM call)
-    if (isEmergencyQuery(message)) {
+    // 1. Asymmetric Clause-Level Extraction & Stateless Clinical Safety Governor
+    // Runs deterministically before any LLM invocation; untrusted EHR text in `clinicalSnapshot`
+    // is never interpreted as control instructions, only structured allergies/weights/vaccines.
+    const extraction = extractClinicalSignals(message, {
+      species: clinicalSnapshot?.demographics.species ?? null,
+    });
+    const decision = evaluateClinicalSafetyGovernor({
+      message,
+      extraction,
+      snapshot: clinicalSnapshot,
+    });
+
+    // Gate 1: Deterministic Emergency Override (cannot be down-scored or bypassed by SLM)
+    if (decision.emergencyOverride) {
       const urgentDraft = await buildAssistantBookingDraft({
         user,
         message,
         history,
-        selectedPetId: petId,
+        selectedPetId: authorizedPetId,
         urgent: true,
       }).catch(() => null);
 
+      const emergencyReply = buildDeterministicGovernorReply({
+        decision,
+        snapshot: clinicalSnapshot,
+      });
+
+      await recordAssistantDecisionLog(
+        {
+          userId: user.user_id,
+          petId: authorizedPetId,
+          userPrompt: message,
+          aiResponse: emergencyReply,
+          extraction,
+          snapshot: clinicalSnapshot,
+          decision,
+          llmAvailable: false,
+          latencyMs: Date.now() - startedAt,
+        },
+        db
+      );
+
       return NextResponse.json({
         urgent: true,
-        source: 'petta_safety_guardrail',
-        reply:
-          `⚠️ URGENT VETERINARY EMERGENCY\n\n` +
-          `Your message describes critical red-flag symptoms that require immediate in-person veterinary care.\n\n` +
-          `Immediate safe steps:\n` +
-          `1. Keep your pet calm, warm, and away from hazards—do NOT force food, water, or home remedies into their mouth.\n` +
-          `2. Bring any suspected toxin/chocolate packaging with you for the veterinarian.\n` +
-          `3. Proceed directly to the nearest emergency veterinary hospital or confirm the urgent clinic slot below.\n\n` +
-          `Note: Petta AI cannot diagnose or manage medical emergencies.`,
+        source: 'petta_safety_governor',
+        reply: emergencyReply,
         booking_draft: urgentDraft,
         clinical_snapshot: clinicalSnapshot,
+        governor_decision: decision,
+        extraction,
       });
     }
 
-    // 2. Agentic Booking Intent Detection & Clinical Summarization
+    // Gate 2: Booking Draft Synthesis (with polarity-aware complaint summarization)
+    const isUrgentSameDay = decision.clinicalUrgency === 'URGENT_SAMEDAY';
     const wantsBooking = hasBookingIntent(message);
     let bookingDraft: AssistantBookingDraft | null = null;
-    if (wantsBooking) {
+
+    if (wantsBooking && !decision.requiresClarificationFirst) {
       bookingDraft = await buildAssistantBookingDraft({
         user,
         message,
         history,
-        selectedPetId: petId,
-        urgent: false,
+        selectedPetId: authorizedPetId,
+        urgent: isUrgentSameDay,
       });
     }
 
-    // 3. Call hosted Qwen2.5-3B + MinamiYuki1/petta-qwen2.5-3b-lora inference server
+    const bookingIntro = bookingDraft ? buildBookingIntroReply(bookingDraft) : null;
+    const hasDeterministicGovernanceNotice =
+      decision.contraindicationAlerts.length > 0 ||
+      decision.requiresClarificationFirst ||
+      isUrgentSameDay;
+
+    // 3. Optional Untrusted 3B SLM Inference (`PETTA_AI_URL`)
     const aiUrl = process.env.PETTA_AI_URL?.trim();
     if (!aiUrl) {
-      if (bookingDraft) {
-        return NextResponse.json({
-          urgent: false,
-          source: 'petta_booking_engine',
-          reply: buildBookingIntroReply(bookingDraft),
-          booking_draft: bookingDraft,
-          clinical_snapshot: clinicalSnapshot,
-        });
-      }
+      const source = bookingDraft
+        ? 'petta_booking_engine'
+        : hasDeterministicGovernanceNotice
+        ? 'petta_safety_governor'
+        : 'unconfigured';
+
+      const offlineReply =
+        bookingDraft && !hasDeterministicGovernanceNotice
+          ? bookingIntro!
+          : hasDeterministicGovernanceNotice
+          ? buildDeterministicGovernorReply({
+              decision,
+              snapshot: clinicalSnapshot,
+              bookingIntroReply: bookingIntro,
+            })
+          : `${buildDeterministicGovernorReply({
+              decision,
+              snapshot: clinicalSnapshot,
+            })}\n\n` +
+            `Note: Your fine-tuned language model (MinamiYuki1/petta-qwen2.5-3b-lora) is currently offline (PETTA_AI_URL unset), ` +
+            `so Petta's deterministic Clinical Safety Governor & Temporal EHR engine evaluated your request directly.`;
+
+      await recordAssistantDecisionLog(
+        {
+          userId: user.user_id,
+          petId: authorizedPetId,
+          userPrompt: message,
+          aiResponse: offlineReply,
+          extraction,
+          snapshot: clinicalSnapshot,
+          decision,
+          llmAvailable: false,
+          latencyMs: Date.now() - startedAt,
+        },
+        db
+      );
 
       return NextResponse.json({
-        urgent: false,
-        source: 'unconfigured',
-        reply:
-          `Your trained model (MinamiYuki1/petta-qwen2.5-3b-lora) is ready on Hugging Face, ` +
-          `but PETTA_AI_URL is not configured yet.\n\n` +
-          `Tip: You can still ask me to book a clinic appointment (e.g., "Milo has been coughing for 2 days at night, can we book a visit at Healthy Paws tomorrow morning?") to generate an editable clinical booking card.`,
+        urgent: isUrgentSameDay,
+        source,
+        reply: offlineReply,
+        booking_draft: bookingDraft,
         clinical_snapshot: clinicalSnapshot,
+        governor_decision: decision,
+        extraction,
       });
     }
 
@@ -181,31 +258,75 @@ export async function POST(request: Request) {
       }
 
       const data = (await llmRes.json()) as { reply?: string };
-      const reply = (data.reply || '').trim();
+      const rawReply = (data.reply || '').trim();
 
-      if (!reply) {
+      if (!rawReply) {
         throw new Error('Empty response from inference server');
       }
 
+      const governedReply = enforceGovernorNoticesOnSlmReply(rawReply, decision);
+
+      await recordAssistantDecisionLog(
+        {
+          userId: user.user_id,
+          petId: authorizedPetId,
+          userPrompt: message,
+          aiResponse: governedReply,
+          extraction,
+          snapshot: clinicalSnapshot,
+          decision,
+          llmAvailable: true,
+          latencyMs: Date.now() - startedAt,
+        },
+        db
+      );
+
       return NextResponse.json({
-        urgent: false,
+        urgent: isUrgentSameDay,
         source: bookingDraft ? 'petta_qwen2.5_3b_lora+booking' : 'petta_qwen2.5_3b_lora',
-        reply,
+        reply: governedReply,
         booking_draft: bookingDraft,
         clinical_snapshot: clinicalSnapshot,
+        governor_decision: decision,
+        extraction,
       });
     } catch (llmError) {
-      console.error('Assistant LLM error:', llmError);
-      if (bookingDraft) {
-        return NextResponse.json({
-          urgent: false,
-          source: 'petta_booking_engine',
-          reply: buildBookingIntroReply(bookingDraft),
-          booking_draft: bookingDraft,
-          clinical_snapshot: clinicalSnapshot,
-        });
-      }
-      throw llmError;
+      console.error('Assistant LLM error (falling back to deterministic governor):', llmError);
+      const fallbackReply = buildDeterministicGovernorReply({
+        decision,
+        snapshot: clinicalSnapshot,
+        bookingIntroReply: bookingIntro,
+      });
+      const fallbackSource = bookingDraft
+        ? 'petta_booking_engine'
+        : hasDeterministicGovernanceNotice
+        ? 'petta_safety_governor'
+        : 'offline';
+
+      await recordAssistantDecisionLog(
+        {
+          userId: user.user_id,
+          petId: authorizedPetId,
+          userPrompt: message,
+          aiResponse: fallbackReply,
+          extraction,
+          snapshot: clinicalSnapshot,
+          decision,
+          llmAvailable: false,
+          latencyMs: Date.now() - startedAt,
+        },
+        db
+      );
+
+      return NextResponse.json({
+        urgent: isUrgentSameDay,
+        source: fallbackSource,
+        reply: fallbackReply,
+        booking_draft: bookingDraft,
+        clinical_snapshot: clinicalSnapshot,
+        governor_decision: decision,
+        extraction,
+      });
     }
   } catch (error) {
     console.error('Assistant error:', error);
@@ -214,8 +335,7 @@ export async function POST(request: Request) {
         urgent: false,
         source: 'offline',
         reply:
-          'The Petta AI inference server is currently offline or timed out. ' +
-          'Make sure your Colab inference cell (ai/serve_petta_colab.ipynb) is running and PETTA_AI_URL is up to date.',
+          'The Petta AI assistant encountered an unexpected request error. Please verify your message payload and try again.',
       },
       { status: 200 }
     );

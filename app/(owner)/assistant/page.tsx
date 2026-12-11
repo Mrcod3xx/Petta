@@ -5,9 +5,16 @@ import Link from 'next/link';
 import { useMutation, useQuery } from '@tanstack/react-query';
 import { api } from '@/lib/api';
 import { formatAge, getSpeciesEmoji } from '@/lib/format';
-import type { AssistantBookingDraft, Clinic, PatientClinicalSnapshot, Pet } from '@/types';
+import type {
+  AssistantBookingDraft,
+  Clinic,
+  GovernorDecision,
+  PatientClinicalSnapshot,
+  Pet,
+} from '@/types';
 import { AssistantBookingCard } from '@/components/assistant-booking-card';
 import { ClinicalContextInspector } from '@/components/clinical-context-inspector';
+import { GovernorDecisionCard } from '@/components/governor-decision-card';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
@@ -28,6 +35,7 @@ interface ChatMessage {
   urgent?: boolean;
   source?: string;
   bookingDraft?: AssistantBookingDraft | null;
+  governorDecision?: GovernorDecision | null;
 }
 
 const SAMPLE_PROMPTS = [
@@ -89,6 +97,7 @@ export default function CareAssistantPage() {
         urgent: boolean;
         source: string;
         booking_draft?: AssistantBookingDraft | null;
+        governor_decision?: GovernorDecision | null;
       }>('/assistant', {
         pet_id: activePet?.pet_id,
         message: query,
@@ -107,6 +116,7 @@ export default function CareAssistantPage() {
           urgent: data.urgent,
           source: data.source,
           bookingDraft: data.booking_draft ?? null,
+          governorDecision: data.governor_decision ?? null,
         },
       ]);
     },
@@ -181,9 +191,12 @@ export default function CareAssistantPage() {
       <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-900 flex items-start gap-2.5">
         <ShieldAlert className="h-4 w-4 text-amber-600 shrink-0 mt-0.5" />
         <div>
-          <span className="font-bold">Clinical Safety Boundary:</span> This assistant does not
-          diagnose diseases or prescribe controlled medications. Emergency symptoms are flagged
-          immediately for in-person veterinary care.
+          <span className="font-bold">
+            PROVISIONAL / NON-DIAGNOSTIC PROTOTYPE (Pending Formal Veterinarian Sign-Off):
+          </span>{' '}
+          This assistant does not diagnose diseases or prescribe medications. Clinical rules are
+          derived from cited veterinary references and surface immediate emergency and
+          contraindication holds prior to language-model generation.
         </div>
       </div>
 
@@ -231,6 +244,9 @@ export default function CareAssistantPage() {
                     </div>
                   )}
                   <p className="leading-relaxed">{m.text}</p>
+                  {m.governorDecision && (
+                    <GovernorDecisionCard decision={m.governorDecision} />
+                  )}
                   {m.bookingDraft && (
                     <AssistantBookingCard
                       draft={m.bookingDraft}

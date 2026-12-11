@@ -313,3 +313,120 @@ export interface PatientClinicalSnapshot {
   }>;
   dataQuality: DataQualityReport;
 }
+
+// ---------------------------------------------------------------------------
+// Milestone 3: Asymmetric Extraction, Cited Rules & Stateless Safety Governor
+// ---------------------------------------------------------------------------
+
+export type ClinicalRuleReviewStatus = 'provisional_pending_vet_review' | 'vet_reviewed';
+
+export type SubstanceExposureStatus =
+  | 'confirmed_or_suspected_ingestion'
+  | 'proposed_administration_only'
+  | 'negated_exposure'
+  | 'unknown';
+
+export interface ExtractedSubstanceExposure {
+  substanceId: string;
+  substanceLabel: string;
+  canonicalAllergenKey: string | null;
+  isToxicHazard: boolean;
+  exposureStatus: SubstanceExposureStatus;
+  matchedSpan: string;
+}
+
+export type SymptomCategory =
+  | 'respiratory'
+  | 'gi'
+  | 'derm'
+  | 'msk'
+  | 'otic_ocular'
+  | 'neuro_tox_hemo'
+  | 'uro'
+  | 'general';
+
+export interface ExtractedSymptom {
+  symptomId: string;
+  label: string;
+  category: SymptomCategory;
+  emergencyRuleId: string | null;
+  polarity: 'affirmed' | 'negated' | 'uncertain';
+  temporalStatus: 'current' | 'historical_or_resolved' | 'unknown';
+  matchedSpan: string;
+}
+
+export interface ClinicalExtractionResult {
+  symptoms: ExtractedSymptom[];
+  exposures: ExtractedSubstanceExposure[];
+  durationDaysEstimate: number | null;
+  slmValidationStatus: 'not_used' | 'valid' | 'rejected_fallback';
+}
+
+export interface ClinicalRuleMetadata {
+  ruleId: string;
+  version: string;
+  category: 'emergency' | 'contraindication' | 'triage' | 'preventive' | 'data_quality';
+  description: string;
+  sourceOrganization: string;
+  sourceTitle: string;
+  sourceUrl: string;
+  reviewStatus: ClinicalRuleReviewStatus;
+  reviewedBy: string | null;
+  reviewedAt: string | null;
+  effectiveFrom: string;
+  effectiveUntil: string | null;
+  enabled: boolean;
+}
+
+export type ClinicalUrgencyLevel =
+  | 'EMERGENCY_IMMEDIATE'
+  | 'URGENT_SAMEDAY'
+  | 'SOON_24_48H'
+  | 'ROUTINE_CONSULT'
+  | 'PREVENTIVE_ONLY'
+  | 'INSUFFICIENT_DATA';
+
+export type PreventiveHealthStatus = 'OVERDUE' | 'DUE_SOON' | 'UP_TO_DATE' | 'NO_RECORDS';
+
+export interface ContraindicationAlert {
+  ruleId: string;
+  reviewStatus: ClinicalRuleReviewStatus;
+  substance: string;
+  exposureStatus: SubstanceExposureStatus;
+  conflictType: 'recorded_allergy' | 'species_toxicity' | 'human_medication_danger';
+  allergyStatus?: AllergyStatus;
+  provenanceCitation: string;
+  sourceOrganization: string;
+  sourceTitle: string;
+  sourceUrl: string;
+  warningMessage: string; // Strictly non-prescribing
+}
+
+export interface TriggeredRuleTrace {
+  ruleId: string;
+  version: string;
+  reviewStatus: ClinicalRuleReviewStatus;
+  summary: string;
+  sourceOrganization: string;
+  sourceTitle: string;
+  sourceUrl: string;
+  contributingRecordIds: number[];
+}
+
+export interface GovernorDecision {
+  // Pure stateless clinical evaluation (no conversationStage!)
+  rulesetVersion: string;
+  reviewStatusBanner: 'PROVISIONAL_PENDING_VET_REVIEW';
+  emergencyOverride: boolean;
+  requiresClarificationFirst: boolean;
+  clarificationQuestions: string[];
+  clinicalUrgency: ClinicalUrgencyLevel;
+  provisionalRiskAssessment: {
+    score: number | null;
+    statusLabel: 'EXPERIMENTAL_PROVISIONAL_UNVALIDATED';
+    evidenceFactors: string[];
+  };
+  preventiveStatus: PreventiveHealthStatus;
+  contraindicationAlerts: ContraindicationAlert[];
+  triggeredRules: TriggeredRuleTrace[];
+}

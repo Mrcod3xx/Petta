@@ -1,5 +1,6 @@
 import { getDb } from '@/lib/db';
 import { getClinicSlotsForDate } from '@/lib/services/appointments';
+import { extractClinicalSignals } from '@/lib/services/clinical-extractor';
 import { addDaysFormatted, formatLocalDate, formatTime12h, toMinutes } from '@/lib/slots';
 import type { AssistantBookingDraft, Clinic, ClinicSlotAvailability, Pet, User } from '@/types';
 
@@ -297,11 +298,99 @@ export function synthesizeClinicalComplaint(params: {
   urgent?: boolean;
 }): { chiefComplaint: string; symptomsDetected: boolean } {
   const combinedText = params.userMessages.join(' ').trim();
-  const matched: SymptomSpec[] = [];
+  const extraction = extractClinicalSignals(combinedText);
 
+  const nonNegatedExtracted = extraction.symptoms.filter((s) => s.polarity !== 'negated');
+  const confirmedToxicExposures = extraction.exposures.filter(
+    (e) =>
+      e.isToxicHazard &&
+      (e.exposureStatus === 'confirmed_or_suspected_ingestion' || e.exposureStatus === 'unknown')
+  );
+
+  // Map extracted non-negated symptoms into clinical intake phrases while also catching
+  // non-negated secondary presentation cues (e.g. eye discharge) not covered by negated spans.
+  const EXTRACTOR_TO_SPEC_ID: Record<string, string> = {
+    dyspnea: 'breathing',
+    seizure_collapse: 'seizure',
+    trace_blood: 'bleeding',
+    severe_bleeding: 'bleeding',
+    vomiting: 'vomiting',
+    diarrhea: 'diarrhea',
+    inappetence: 'inappetence',
+    coughing: 'coughing',
+    sneezing_nasal: 'sneezing',
+    fever: 'fever',
+    lethargy: 'lethargy',
+    lameness: 'lameness',
+    ear_irritation: 'ear_irritation',
+    pruritus_ectoparasites: 'pruritus',
+    wound: 'wound',
+  };
+
+  const negatedSpecIds = new Set<string>();
+  for (const s of extraction.symptoms) {
+    if (s.polarity === 'negated') {
+      const mapped = EXTRACTOR_TO_SPEC_ID[s.symptomId];
+      if (mapped) negatedSpecIds.add(mapped);
+    }
+  }
+  for (const e of extraction.exposures) {
+    if (e.exposureStatus === 'negated_exposure' || e.exposureStatus === 'proposed_administration_only') {
+      if (e.isToxicHazard) negatedSpecIds.add('toxin');
+    }
+  }
+
+  const matched: Array<{
+    id: string;
+    label: string;
+    category: SymptomSpec['category'];
+  }> = [];
+  const seenIds = new Set<string>();
+
+  for (const sym of nonNegatedExtracted) {
+    const mappedId = EXTRACTOR_TO_SPEC_ID[sym.symptomId] ?? sym.symptomId;
+    if (seenIds.has(mappedId)) continue;
+    seenIds.add(mappedId);
+
+    const spec = SYMPTOM_SPECS.find((sp) => sp.id === mappedId);
+    const category: SymptomSpec['category'] =
+      spec?.category ??
+      (sym.category === 'neuro_tox_hemo' || sym.category === 'uro'
+        ? 'neuro_emergency'
+        : (sym.category as SymptomSpec['category']));
+
+    let baseLabel = spec?.label ?? sym.label;
+    if (sym.polarity === 'uncertain') {
+      baseLabel = `possible ${baseLabel}`;
+    } else if (sym.temporalStatus === 'historical_or_resolved') {
+      baseLabel = `reported prior ${baseLabel}`;
+    }
+
+    matched.push({
+      id: mappedId,
+      label: baseLabel,
+      category,
+    });
+  }
+
+  for (const tox of confirmedToxicExposures) {
+    if (!seenIds.has('toxin')) {
+      seenIds.add('toxin');
+      matched.push({
+        id: 'toxin',
+        label: `suspected ${tox.substanceLabel.toLowerCase()} exposure`,
+        category: 'neuro_emergency',
+      });
+    }
+  }
+
+  // Fallback check ONLY for unmapped minor specs (e.g. eye_discharge) that were NOT negated
   for (const spec of SYMPTOM_SPECS) {
+    if (seenIds.has(spec.id) || negatedSpecIds.has(spec.id)) continue;
+    if (['breathing', 'seizure', 'toxin', 'bleeding'].includes(spec.id)) continue;
     if (spec.patterns.some((re) => re.test(combinedText))) {
-      matched.push(spec);
+      seenIds.add(spec.id);
+      matched.push({ id: spec.id, label: spec.label, category: spec.category });
     }
   }
 
