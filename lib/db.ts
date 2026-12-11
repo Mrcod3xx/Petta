@@ -3,6 +3,11 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { Pool } from 'pg';
 import { hashPassword } from '@/lib/password';
+import {
+  assertAllMigrationsApplied,
+  createSqliteMigrationTarget,
+  runMigrations,
+} from '@/lib/migrations/runner';
 import { addDaysFormatted, formatLocalDate, getDayOfWeekFromDate } from '@/lib/slots';
 
 export type SqlParam = string | number | bigint | Uint8Array | null;
@@ -52,6 +57,8 @@ function extractInsertId(row: Record<string, unknown> | undefined): number {
     'record_id',
     'vaccination_id',
     'notification_id',
+    'identifier_id',
+    'log_id',
   ];
   for (const k of idKeys) {
     if (row[k] !== undefined && row[k] !== null) {
@@ -628,16 +635,26 @@ export async function getDb(): Promise<DbClient> {
 
   if (!globalForDb.__pettaInitPromise) {
     globalForDb.__pettaInitPromise = (async () => {
-      if (isPostgres) {
-        const schemaSql = fs.readFileSync(
-          path.join(process.cwd(), 'db', 'schema.postgres.sql'),
-          'utf8'
-        );
-        await globalForDb.__pettaPgPool!.query(schemaSql);
+      try {
+        if (isPostgres) {
+          // PostgreSQL migrations run explicitly via `npm run db:migrate -- --accept-database-url`
+          // (configured in render.yaml startCommand). Startup fails loudly if any migration is pending.
+          await assertAllMigrationsApplied(client, 'postgres');
+          await client.transaction(async (tx) => {
+            await seedIfEmpty(tx);
+          });
+        } else {
+          // Local dev & test SQLite: seed baseline demo data when empty, then auto-apply numbered
+          // migrations idempotently (backfilling seeded pets into pet_identifiers on first run).
+          await client.transaction(async (tx) => {
+            await seedIfEmpty(tx);
+          });
+          await runMigrations(createSqliteMigrationTarget(globalForDb.__pettaSqlite!));
+        }
+      } catch (err) {
+        globalForDb.__pettaInitPromise = undefined;
+        throw err;
       }
-      await client.transaction(async (tx) => {
-        await seedIfEmpty(tx);
-      });
     })();
   }
 

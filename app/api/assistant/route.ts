@@ -6,7 +6,12 @@ import {
   hasBookingIntent,
   type AssistantHistoryItem,
 } from '@/lib/services/assistant-booking';
-import type { AssistantBookingDraft, Pet } from '@/types';
+import { hasActiveCareRelationship } from '@/lib/services/pet-identifiers';
+import {
+  buildPatientClinicalSnapshot,
+  serializeSnapshotForUntrustedPrompt,
+} from '@/lib/services/temporal-ehr';
+import type { AssistantBookingDraft, PatientClinicalSnapshot } from '@/types';
 
 const EMERGENCY_PATTERNS = [
   /seizure/i,
@@ -73,18 +78,18 @@ export async function POST(request: Request) {
     }
 
     let petContext = '';
-    if (petId && Number.isInteger(petId)) {
+    let clinicalSnapshot: PatientClinicalSnapshot | null = null;
+    if (petId && Number.isInteger(petId) && petId > 0) {
       const db = await getDb();
-      const pet = await db.get<Pet>(
-        `SELECT * FROM pets WHERE pet_id = ? AND (? != 'owner' OR owner_id = ?)`,
-        [petId, user.role, user.user_id]
-      );
-      if (pet) {
-        petContext =
-          `Patient Context: Name=${pet.name}, Species=${pet.species}, Breed=${pet.breed}, ` +
-          `Sex=${pet.sex}, DOB=${pet.date_of_birth}, ` +
-          `Weight=${pet.current_weight_kg ? `${pet.current_weight_kg} kg` : 'unknown'}, ` +
-          `Allergies=${pet.allergies || 'none reported'}.`;
+      const canReadPet = await hasActiveCareRelationship(db, {
+        petId,
+        actor: user,
+      });
+      if (canReadPet) {
+        clinicalSnapshot = await buildPatientClinicalSnapshot(petId, undefined, db);
+        if (clinicalSnapshot) {
+          petContext = serializeSnapshotForUntrustedPrompt(clinicalSnapshot);
+        }
       }
     }
 
@@ -110,6 +115,7 @@ export async function POST(request: Request) {
           `3. Proceed directly to the nearest emergency veterinary hospital or confirm the urgent clinic slot below.\n\n` +
           `Note: Petta AI cannot diagnose or manage medical emergencies.`,
         booking_draft: urgentDraft,
+        clinical_snapshot: clinicalSnapshot,
       });
     }
 
@@ -135,6 +141,7 @@ export async function POST(request: Request) {
           source: 'petta_booking_engine',
           reply: buildBookingIntroReply(bookingDraft),
           booking_draft: bookingDraft,
+          clinical_snapshot: clinicalSnapshot,
         });
       }
 
@@ -145,6 +152,7 @@ export async function POST(request: Request) {
           `Your trained model (MinamiYuki1/petta-qwen2.5-3b-lora) is ready on Hugging Face, ` +
           `but PETTA_AI_URL is not configured yet.\n\n` +
           `Tip: You can still ask me to book a clinic appointment (e.g., "Milo has been coughing for 2 days at night, can we book a visit at Healthy Paws tomorrow morning?") to generate an editable clinical booking card.`,
+        clinical_snapshot: clinicalSnapshot,
       });
     }
 
@@ -184,6 +192,7 @@ export async function POST(request: Request) {
         source: bookingDraft ? 'petta_qwen2.5_3b_lora+booking' : 'petta_qwen2.5_3b_lora',
         reply,
         booking_draft: bookingDraft,
+        clinical_snapshot: clinicalSnapshot,
       });
     } catch (llmError) {
       console.error('Assistant LLM error:', llmError);
@@ -193,6 +202,7 @@ export async function POST(request: Request) {
           source: 'petta_booking_engine',
           reply: buildBookingIntroReply(bookingDraft),
           booking_draft: bookingDraft,
+          clinical_snapshot: clinicalSnapshot,
         });
       }
       throw llmError;

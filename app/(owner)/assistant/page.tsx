@@ -5,8 +5,9 @@ import Link from 'next/link';
 import { useMutation, useQuery } from '@tanstack/react-query';
 import { api } from '@/lib/api';
 import { formatAge, getSpeciesEmoji } from '@/lib/format';
-import type { AssistantBookingDraft, Clinic, Pet } from '@/types';
+import type { AssistantBookingDraft, Clinic, PatientClinicalSnapshot, Pet } from '@/types';
 import { AssistantBookingCard } from '@/components/assistant-booking-card';
+import { ClinicalContextInspector } from '@/components/clinical-context-inspector';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
@@ -60,6 +61,18 @@ export default function CareAssistantPage() {
 
   const activePet =
     pets.find((p) => String(p.pet_id) === selectedPetId) || pets[0] || null;
+
+  const { data: clinicalSnapshot, isLoading: isSnapshotLoading } =
+    useQuery<PatientClinicalSnapshot>({
+      queryKey: ['clinical-snapshot', activePet?.pet_id],
+      queryFn: async () =>
+        (
+          await api.get<PatientClinicalSnapshot>(
+            `/pets/${activePet!.pet_id}/clinical-snapshot`
+          )
+        ).data,
+      enabled: Boolean(activePet?.pet_id),
+    });
 
   const chatMutation = useMutation({
     mutationFn: async (query: string) => {
@@ -173,6 +186,12 @@ export default function CareAssistantPage() {
           immediately for in-person veterinary care.
         </div>
       </div>
+
+      {/* Collapsible Temporal Clinical Context & Provenance Inspector (Milestone 2b) */}
+      <ClinicalContextInspector
+        snapshot={clinicalSnapshot}
+        isLoading={isSnapshotLoading}
+      />
 
       <Card className="overflow-hidden">
         <CardHeader className="border-b border-slate-100 py-3.5 px-4 flex flex-row items-center justify-between">
