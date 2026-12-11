@@ -10,7 +10,9 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
-    "test": "node --test-concurrency=1 --import ./tests/register-ts-paths.mjs --test tests/m1-baseline-booking.test.ts",
+    "test": "node --test-concurrency=1 --import ./tests/register-ts-paths.mjs --test tests/m1-baseline-booking.test.ts tests/m2a-migrations-parity.test.ts",
+    "db:migrate": "node --import ./scripts/register-ts-paths.mjs scripts/run-migrations.ts",
+    "db:migrate:dry-run": "node --import ./scripts/register-ts-paths.mjs scripts/run-migrations.ts --dry-run",
     "db:init": "node scripts/init-postgres.mjs"
   },
   "dependencies": {
@@ -44,6 +46,7 @@
     "zod": "^3.25.76"
   },
   "devDependencies": {
+    "@electric-sql/pglite": "0.6.3",
     "eslint": "^9",
     "eslint-config-next": "16.3.5"
   }

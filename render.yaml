@@ -10,8 +10,10 @@ services:
     runtime: node
     plan: free
     buildCommand: npm install && npm run build
-    startCommand: npm start
+    startCommand: npm run db:migrate -- --accept-database-url && npm start
     envVars:
+      - key: NODE_VERSION
+        value: 24.15.0
       - key: NODE_ENV
         value: production
       - key: DATABASE_URL
