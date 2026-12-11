@@ -153,7 +153,7 @@ const SYMPTOM_DEFS: SymptomPatternDef[] = [
     label: 'coughing',
     category: 'respiratory',
     emergencyRuleId: null,
-    patterns: [/\b(?:cough(?:ing|s|ed)?|umuubo|\bubo\b|hacking)\b/i],
+    patterns: [/\b(?:cough(?:ing|s|ed)?|umuubo|inuubo|umiubo|umubo|\bubo\b|hacking)\b/i],
   },
   {
     symptomId: 'sneezing_nasal',
