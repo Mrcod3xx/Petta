@@ -2,7 +2,15 @@ import { getDb } from '@/lib/db';
 import { getClinicSlotsForDate } from '@/lib/services/appointments';
 import { extractClinicalSignals } from '@/lib/services/clinical-extractor';
 import { addDaysFormatted, formatLocalDate, formatTime12h, toMinutes } from '@/lib/slots';
-import type { AssistantBookingDraft, Clinic, ClinicSlotAvailability, Pet, User } from '@/types';
+import type {
+  AssistantBookingDraft,
+  Clinic,
+  ClinicSlotAvailability,
+  MultiClinicRankedCandidate,
+  PatientClinicalSnapshot,
+  Pet,
+  User,
+} from '@/types';
 
 export interface AssistantHistoryItem {
   role: 'user' | 'assistant';
@@ -440,17 +448,105 @@ export function synthesizeClinicalComplaint(params: {
   };
 }
 
+export function extractExplicitPetIdReference(text: string): number | null {
+  const match = text.match(/\bpet\s*#?\s*(\d+)\b/i);
+  if (!match) return null;
+  const parsed = Number(match[1]);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : null;
+}
+
+export type TargetPetResolution =
+  | { status: 'resolved'; pet: Pet }
+  | { status: 'ambiguous'; candidates: Pet[] }
+  | { status: 'unauthorized_pet_reference'; referencedPetId: number }
+  | { status: 'no_pets' };
+
+function findNamedPetsInText(text: string, pets: Pet[]): Pet[] {
+  if (pets.length === 0) return [];
+  const lower = text.toLowerCase();
+  const sorted = [...pets].sort((a, b) => b.name.length - a.name.length);
+  const occupiedSpans: Array<{ start: number; end: number }> = [];
+  const matches: Pet[] = [];
+
+  for (const pet of sorted) {
+    const escaped = pet.name.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    if (!escaped) continue;
+    const re = new RegExp(`\\b${escaped}\\b`, 'gi');
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(lower)) !== null) {
+      const start = m.index;
+      const end = start + m[0].length;
+      const overlapsLonger = occupiedSpans.some(
+        (span) => start < span.end && end > span.start
+      );
+      if (!overlapsLonger) {
+        occupiedSpans.push({ start, end });
+        if (!matches.some((existing) => existing.pet_id === pet.pet_id)) {
+          matches.push(pet);
+        }
+        break;
+      }
+    }
+  }
+
+  return matches;
+}
+
+export function resolveTargetPetForBooking(params: {
+  text: string;
+  pets: Pet[];
+  selectedPetId: number | null;
+  actorRole: User['role'];
+}): TargetPetResolution {
+  const { text, pets, selectedPetId, actorRole } = params;
+
+  const explicitRefId = extractExplicitPetIdReference(text);
+  if (explicitRefId !== null && actorRole === 'owner' && !pets.some((p) => p.pet_id === explicitRefId)) {
+    return { status: 'unauthorized_pet_reference', referencedPetId: explicitRefId };
+  }
+
+  if (
+    selectedPetId !== null &&
+    Number.isInteger(selectedPetId) &&
+    selectedPetId > 0 &&
+    actorRole === 'owner' &&
+    !pets.some((p) => p.pet_id === selectedPetId)
+  ) {
+    return { status: 'unauthorized_pet_reference', referencedPetId: selectedPetId };
+  }
+
+  if (pets.length === 0) {
+    return { status: 'no_pets' };
+  }
+
+  const namedMatches = findNamedPetsInText(text, pets);
+  if (namedMatches.length === 1) {
+    return { status: 'resolved', pet: namedMatches[0] };
+  }
+  if (namedMatches.length > 1) {
+    return { status: 'ambiguous', candidates: namedMatches };
+  }
+
+  if (selectedPetId) {
+    const selected = pets.find((p) => p.pet_id === selectedPetId);
+    if (selected) {
+      return { status: 'resolved', pet: selected };
+    }
+  }
+
+  if (pets.length === 1) {
+    return { status: 'resolved', pet: pets[0] };
+  }
+
+  return { status: 'ambiguous', candidates: pets };
+}
+
 function matchPetFromText(text: string, pets: Pet[], selectedPetId: number | null): Pet | null {
   if (pets.length === 0) return null;
 
-  const lower = text.toLowerCase();
-  // Match longer pet names first to avoid substring ambiguity
-  const sorted = [...pets].sort((a, b) => b.name.length - a.name.length);
-  for (const pet of sorted) {
-    const escaped = pet.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    if (new RegExp(`\\b${escaped}\\b`, 'i').test(lower)) {
-      return pet;
-    }
+  const namedMatches = findNamedPetsInText(text, pets);
+  if (namedMatches.length >= 1) {
+    return namedMatches[0];
   }
 
   if (selectedPetId) {
@@ -461,7 +557,7 @@ function matchPetFromText(text: string, pets: Pet[], selectedPetId: number | nul
   return pets[0];
 }
 
-function matchClinicFromText(text: string, clinics: Clinic[]): Clinic | null {
+export function matchExplicitClinicFromText(text: string, clinics: Clinic[]): Clinic | null {
   if (clinics.length === 0) return null;
   const lower = text.toLowerCase();
 
@@ -497,42 +593,126 @@ function matchClinicFromText(text: string, clinics: Clinic[]): Clinic | null {
     }
   }
 
-  return bestClinic ?? clinics[0];
+  return bestScore > 0 ? bestClinic : null;
 }
 
-function matchServiceFromText(text: string, clinic: Clinic, symptomsDetected: boolean): string {
+function matchClinicFromText(text: string, clinics: Clinic[]): Clinic | null {
+  if (clinics.length === 0) return null;
+  return matchExplicitClinicFromText(text, clinics) ?? clinics[0];
+}
+
+export function matchServiceFromTextWithFlag(
+  text: string,
+  clinic: Clinic,
+  symptomsDetected: boolean
+): { serviceType: string; serviceMatched: boolean } {
   const services = clinic.services_offered
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean);
 
-  if (services.length === 0) return 'General Clinical Checkup';
+  if (services.length === 0) {
+    return { serviceType: 'General Clinical Checkup', serviceMatched: false };
+  }
 
   const lower = text.toLowerCase();
   const findService = (re: RegExp) => services.find((s) => re.test(s));
 
   if (/\b(?:vaccin|booster|rabies|dhpp|5-in-1|bakuna|shot)\b/i.test(lower)) {
     const match = findService(/vaccin|booster|immun/i);
-    if (match) return match;
+    if (match) return { serviceType: match, serviceMatched: true };
+    return {
+      serviceType: findService(/checkup|general|consult|wellness/i) ?? services[0],
+      serviceMatched: false,
+    };
   }
   if (/\b(?:deworm|purga|parasite)\b/i.test(lower)) {
     const match = findService(/deworm|parasite/i);
-    if (match) return match;
+    if (match) return { serviceType: match, serviceMatched: true };
+    return {
+      serviceType: findService(/checkup|general|consult|wellness/i) ?? services[0],
+      serviceMatched: false,
+    };
   }
   if (/\b(?:surg|neuter|spay|kapon|stitch|laceration)\b/i.test(lower)) {
     const match = findService(/surg/i);
-    if (match) return match;
+    if (match) return { serviceType: match, serviceMatched: true };
+    return {
+      serviceType: findService(/checkup|general|consult|wellness/i) ?? services[0],
+      serviceMatched: false,
+    };
   }
   if (/\b(?:dental|teeth|cleaning|prophylaxis)\b/i.test(lower)) {
     const match = findService(/dental/i);
-    if (match) return match;
+    if (match) return { serviceType: match, serviceMatched: true };
+    return {
+      serviceType: findService(/checkup|general|consult|wellness/i) ?? services[0],
+      serviceMatched: false,
+    };
   }
   if (/\b(?:groom|bath|ligo)\b/i.test(lower) && !symptomsDetected) {
     const match = findService(/groom/i);
-    if (match) return match;
+    if (match) return { serviceType: match, serviceMatched: true };
+    return {
+      serviceType: findService(/checkup|general|consult|wellness/i) ?? services[0],
+      serviceMatched: false,
+    };
   }
 
-  return findService(/checkup|general|consult|wellness/i) ?? services[0];
+  const generalMatch = findService(/checkup|general|consult|wellness/i);
+  if (generalMatch) {
+    return { serviceType: generalMatch, serviceMatched: true };
+  }
+  return { serviceType: services[0], serviceMatched: false };
+}
+
+function matchServiceFromText(text: string, clinic: Clinic, symptomsDetected: boolean): string {
+  return matchServiceFromTextWithFlag(text, clinic, symptomsDetected).serviceType;
+}
+
+export function buildProvenanceIntakeSummary(snapshot: PatientClinicalSnapshot | null): string | null {
+  if (!snapshot) return null;
+  const parts: string[] = [];
+
+  if (snapshot.allergies.length > 0) {
+    const allergenList = snapshot.allergies
+      .map((a) => {
+        const refs = a.provenance
+          .map((p) => `${p.sourceTable}#${p.sourceRecordId} (${p.authority})`)
+          .join(', ');
+        return `${a.value}${refs ? ` [${refs}]` : ''}`;
+      })
+      .join('; ');
+    parts.push(`Allergies (${snapshot.allergyStatus}): ${allergenList}`);
+  } else if (snapshot.allergyStatus === 'unrecorded') {
+    parts.push('Allergies: Unrecorded (verify at intake)');
+  } else if (snapshot.allergyStatus === 'owner_reported_none') {
+    parts.push('Allergies: owner_reported_none (not vet-confirmed NKDA)');
+  }
+
+  const pct = snapshot.weightTrajectory.value.percentageChange;
+  if (pct !== null && pct <= -5.0) {
+    const recIds = snapshot.weightTrajectory.provenance
+      .map((p) => `#${p.sourceRecordId}`)
+      .join(',');
+    parts.push(
+      `Weight trend: ${pct}% (${snapshot.weightTrajectory.value.latestKg ?? '?'} kg latest) across records ${recIds}`
+    );
+  }
+
+  const overdueItems = [
+    ...snapshot.vaccinationStatus
+      .filter((v) => v.value.status === 'overdue')
+      .map((v) => v.value.vaccineName),
+    ...snapshot.dewormingStatus
+      .filter((d) => d.value.status === 'overdue')
+      .map((d) => d.value.productName),
+  ];
+  if (overdueItems.length > 0) {
+    parts.push(`Overdue preventive: ${overdueItems.join(', ')}`);
+  }
+
+  return parts.length > 0 ? parts.join(' | ') : null;
 }
 
 function extractRequestedDate(text: string, now: Date): { dateStr: string; explicit: boolean } {
@@ -647,12 +827,142 @@ function pickBestSlot(
   return openSlots[0];
 }
 
+export async function rankVerifiedClinicsForBooking(params: {
+  clinics: Clinic[];
+  combinedUserText: string;
+  latestMessage: string;
+  symptomsDetected: boolean;
+  urgent: boolean;
+  enableMultiClinicRanking?: boolean;
+  now?: Date;
+}): Promise<{
+  requestedDate: string;
+  ranked: MultiClinicRankedCandidate[];
+}> {
+  const {
+    clinics,
+    combinedUserText,
+    latestMessage,
+    symptomsDetected,
+    urgent,
+    enableMultiClinicRanking = true,
+    now = new Date(),
+  } = params;
+
+  const { dateStr: requestedDate } = extractRequestedDate(
+    urgent ? 'today' : latestMessage,
+    now
+  );
+  const timePref = extractTimePreference(latestMessage);
+  const explicitClinic = matchExplicitClinicFromText(combinedUserText, clinics);
+
+  const candidateClinics =
+    enableMultiClinicRanking || clinics.length === 0
+      ? clinics
+      : [explicitClinic ?? clinics[0]];
+
+  const baseDate = new Date(`${requestedDate}T12:00:00`);
+  const ranked: MultiClinicRankedCandidate[] = [];
+
+  for (const clinic of candidateClinics) {
+    const { serviceType, serviceMatched } = matchServiceFromTextWithFlag(
+      combinedUserText,
+      clinic,
+      symptomsDetected
+    );
+
+    let chosenDate: string | null = null;
+    let chosenOffset = 0;
+    let availableSlots: ClinicSlotAvailability[] = [];
+    let chosenSlot: ClinicSlotAvailability | null = null;
+
+    for (let offset = 0; offset < 7; offset++) {
+      const candidateDate = addDaysFormatted(baseDate, offset);
+      const slotData = await getClinicSlotsForDate(clinic.clinic_id, candidateDate);
+      if (slotData && slotData.is_open) {
+        const candidate = pickBestSlot(slotData.slots, timePref);
+        if (candidate) {
+          chosenDate = candidateDate;
+          chosenOffset = offset;
+          availableSlots = slotData.slots;
+          chosenSlot = candidate;
+          break;
+        }
+      }
+    }
+
+    if (!chosenSlot || !chosenDate) {
+      continue;
+    }
+
+    const isExplicitlyRequested = explicitClinic?.clinic_id === clinic.clinic_id;
+    let rankScore = 0;
+    const rationaleReasons: string[] = [];
+
+    if (isExplicitlyRequested) {
+      rankScore += 100;
+      rationaleReasons.push('requested clinic');
+    }
+    if (serviceMatched) {
+      rankScore += 40;
+      rationaleReasons.push(`offers ${serviceType}`);
+    }
+    if (urgent) {
+      rankScore += chosenOffset === 0 ? 60 : Math.max(0, 35 - chosenOffset * 10);
+      if (chosenOffset === 0) rationaleReasons.push('same-day emergency availability');
+    } else {
+      rankScore += Math.max(0, 35 - chosenOffset * 8);
+      if (chosenOffset === 0) rationaleReasons.push('available on requested date');
+    }
+    if (timePref.period && chosenSlot.period === timePref.period) {
+      rankScore += 15;
+      rationaleReasons.push(`matches ${timePref.period} preference`);
+    }
+    if (
+      timePref.targetMinutes !== null &&
+      Math.abs(toMinutes(chosenSlot.time_slot) - timePref.targetMinutes) <= 60
+    ) {
+      rankScore += 5;
+    }
+    rankScore += Math.min(10, chosenSlot.remaining * 2);
+    rationaleReasons.push(`${chosenSlot.remaining} slot(s) remaining`);
+
+    ranked.push({
+      clinicId: clinic.clinic_id,
+      clinicName: clinic.clinic_name,
+      clinicLocation: clinic.location,
+      serviceType,
+      serviceMatched,
+      scheduleDate: chosenDate,
+      timeSlot: chosenSlot.time_slot,
+      timeSlotLabel: formatTime12h(chosenSlot.time_slot),
+      daysFromRequested: chosenOffset,
+      remainingCapacity: chosenSlot.remaining,
+      rankScore,
+      rationale: rationaleReasons.join(' • '),
+      availableSlots,
+    });
+  }
+
+  ranked.sort((a, b) => {
+    if (b.rankScore !== a.rankScore) return b.rankScore - a.rankScore;
+    if (a.daysFromRequested !== b.daysFromRequested) {
+      return a.daysFromRequested - b.daysFromRequested;
+    }
+    return a.clinicId - b.clinicId;
+  });
+
+  return { requestedDate, ranked };
+}
+
 export async function buildAssistantBookingDraft(params: {
   user: User;
   message: string;
   history: AssistantHistoryItem[];
   selectedPetId: number | null;
   urgent?: boolean;
+  clinicalSnapshot?: PatientClinicalSnapshot | null;
+  enableMultiClinicRanking?: boolean;
 }): Promise<AssistantBookingDraft | null> {
   const db = await getDb();
 
@@ -680,9 +990,6 @@ export async function buildAssistantBookingDraft(params: {
   const pet = matchPetFromText(combinedUserText, pets, params.selectedPetId);
   if (!pet) return null;
 
-  const clinic = matchClinicFromText(combinedUserText, clinics);
-  if (!clinic) return null;
-
   // Preliminary symptom check for service matching
   const prelimSummary = synthesizeClinicalComplaint({
     userMessages: allUserMessages,
@@ -690,68 +997,54 @@ export async function buildAssistantBookingDraft(params: {
     urgent: params.urgent,
   });
 
-  const serviceType = matchServiceFromText(
+  const { requestedDate, ranked } = await rankVerifiedClinicsForBooking({
+    clinics,
     combinedUserText,
-    clinic,
-    prelimSummary.symptomsDetected
-  );
+    latestMessage: params.message,
+    symptomsDetected: prelimSummary.symptomsDetected,
+    urgent: Boolean(params.urgent),
+    enableMultiClinicRanking: params.enableMultiClinicRanking ?? true,
+  });
 
+  if (ranked.length === 0) {
+    return null;
+  }
+
+  const primary = ranked[0];
   const finalSummary = synthesizeClinicalComplaint({
     userMessages: allUserMessages,
-    serviceType,
+    serviceType: primary.serviceType,
     urgent: params.urgent,
   });
 
-  const now = new Date();
-  const { dateStr: requestedDate } = extractRequestedDate(
-    params.urgent ? 'today' : params.message,
-    now
-  );
-  const timePref = extractTimePreference(params.message);
+  const provenanceSummary = buildProvenanceIntakeSummary(params.clinicalSnapshot ?? null);
+  const chiefComplaintWithProvenance = provenanceSummary
+    ? `${finalSummary.chiefComplaint}\nClinical EHR Context: ${provenanceSummary}`
+    : finalSummary.chiefComplaint;
 
-  // Resolve an open day with at least one available slot (checking up to 7 days ahead)
-  let chosenDate = requestedDate;
-  let dateAdjustedNote: string | null = null;
-  let availableSlots: ClinicSlotAvailability[] = [];
-  let chosenSlot: ClinicSlotAvailability | null = null;
-
-  const baseDate = new Date(`${requestedDate}T12:00:00`);
-  for (let offset = 0; offset < 7; offset++) {
-    const candidateDate = addDaysFormatted(baseDate, offset);
-    const slotData = await getClinicSlotsForDate(clinic.clinic_id, candidateDate);
-    if (slotData && slotData.is_open) {
-      const candidate = pickBestSlot(slotData.slots, timePref);
-      if (candidate) {
-        chosenDate = candidateDate;
-        availableSlots = slotData.slots;
-        chosenSlot = candidate;
-        if (offset > 0) {
-          dateAdjustedNote = `${clinic.clinic_name} had no open slots on ${requestedDate}; moved to next available date (${candidateDate}).`;
-        }
-        break;
-      }
-    }
-  }
-
-  if (!chosenSlot) {
-    return null;
-  }
+  const dateAdjustedNote =
+    primary.daysFromRequested > 0
+      ? `${primary.clinicName} had no open slots on ${requestedDate}; moved to next available date (${primary.scheduleDate}).`
+      : null;
 
   return {
     pet_id: pet.pet_id,
     pet_name: pet.name,
     pet_species: pet.species,
     pet_breed: pet.breed,
-    clinic_id: clinic.clinic_id,
-    clinic_name: clinic.clinic_name,
-    clinic_location: clinic.location,
-    service_type: serviceType,
-    schedule_date: chosenDate,
-    time_slot: chosenSlot.time_slot,
-    time_slot_label: formatTime12h(chosenSlot.time_slot),
-    chief_complaint: finalSummary.chiefComplaint,
+    clinic_id: primary.clinicId,
+    clinic_name: primary.clinicName,
+    clinic_location: primary.clinicLocation,
+    service_type: primary.serviceType,
+    schedule_date: primary.scheduleDate,
+    time_slot: primary.timeSlot,
+    time_slot_label: primary.timeSlotLabel,
+    chief_complaint: chiefComplaintWithProvenance,
     symptoms_detected: finalSummary.symptomsDetected,
     date_adjusted_note: dateAdjustedNote,
-    available_slots: availableSlots,
+    available_slots: primary.availableSlots,
+    ranked_alternatives: ranked.slice(1, 3),
+    ranking_rationale: primary.rationale,
+    provenance_summary: provenanceSummary,
   };
 }

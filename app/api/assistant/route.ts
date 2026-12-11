@@ -5,8 +5,18 @@ import { recordAssistantDecisionLog } from '@/lib/services/ai-audit-log';
 import {
   buildAssistantBookingDraft,
   hasBookingIntent,
+  resolveTargetPetForBooking,
   type AssistantHistoryItem,
+  type TargetPetResolution,
 } from '@/lib/services/assistant-booking';
+import {
+  authorizePettaAction,
+  createOrLoadAssistantSession,
+  SessionAuthError,
+  SessionConflictError,
+  SessionNotFoundError,
+  transitionAssistantSession,
+} from '@/lib/services/assistant-orchestrator';
 import { extractClinicalSignals } from '@/lib/services/clinical-extractor';
 import { hasActiveCareRelationship } from '@/lib/services/pet-identifiers';
 import {
@@ -17,7 +27,14 @@ import {
   buildPatientClinicalSnapshot,
   serializeSnapshotForUntrustedPrompt,
 } from '@/lib/services/temporal-ehr';
-import type { AssistantBookingDraft, GovernorDecision, PatientClinicalSnapshot } from '@/types';
+import type {
+  AssistantBookingDraft,
+  ConversationStage,
+  DisambiguationPetOption,
+  GovernorDecision,
+  PatientClinicalSnapshot,
+  Pet,
+} from '@/types';
 
 function buildBookingIntroReply(draft: AssistantBookingDraft): string {
   const symptomNote = draft.symptoms_detected
@@ -74,7 +91,18 @@ export async function POST(request: Request) {
   try {
     const body = await request.json();
     const message = String(body.message || '').trim();
-    const petId = body.pet_id ? Number(body.pet_id) : null;
+    const explicitPetId = body.pet_id ? Number(body.pet_id) : null;
+    const requestedSessionId =
+      typeof body.session_id === 'string' && body.session_id.trim()
+        ? body.session_id.trim()
+        : null;
+    const expectedStateVersion =
+      typeof body.state_version === 'number' && Number.isInteger(body.state_version)
+        ? body.state_version
+        : null;
+    const enableMultiClinicRanking =
+      typeof body.enable_multi_clinic === 'boolean' ? body.enable_multi_clinic : true;
+
     const rawHistory = Array.isArray(body.history) ? body.history.slice(-8) : [];
     const history: AssistantHistoryItem[] = rawHistory.filter(
       (h: unknown): h is AssistantHistoryItem =>
@@ -90,27 +118,93 @@ export async function POST(request: Request) {
     }
 
     const db = await getDb();
+
+    // 1. Load or create persistent versioned assistant session (409 on stale version / expired / cancelled)
+    const session = await createOrLoadAssistantSession(
+      {
+        sessionId: requestedSessionId,
+        expectedStateVersion,
+        actor: user,
+        petId: explicitPetId,
+      },
+      db
+    );
+
+    const isResumingPetDisambiguation =
+      session.stage === 'CONTEXT_VALIDATION' &&
+      Boolean(session.collectedEntities.pendingBookingMessage);
+    const wantsBooking = hasBookingIntent(message) || isResumingPetDisambiguation;
+    const combinedBookingText = isResumingPetDisambiguation
+      ? `${session.collectedEntities.pendingBookingMessage} ${message}`
+      : message;
+
+    // 2. Load actor pets & enforce capability-gated booking authorization (HS-26 & HS-27)
+    const actorPets =
+      user.role === 'owner'
+        ? await db.all<Pet>('SELECT * FROM pets WHERE owner_id = ? ORDER BY pet_id ASC', [
+            user.user_id,
+          ])
+        : await db.all<Pet>('SELECT * FROM pets ORDER BY pet_id ASC LIMIT 50');
+
+    let petResolution: TargetPetResolution | null = null;
+    let candidatePetId: number | null = explicitPetId ?? session.petId;
+
+    if (wantsBooking) {
+      petResolution = resolveTargetPetForBooking({
+        text: combinedBookingText,
+        pets: actorPets,
+        selectedPetId: explicitPetId ?? session.petId,
+        actorRole: user.role,
+      });
+
+      if (petResolution.status === 'unauthorized_pet_reference') {
+        await authorizePettaAction(
+          {
+            action: 'CREATE_BOOKING_DRAFT',
+            actor: user,
+            sessionOwnerUserId: session.userId,
+            targetPetId: petResolution.referencedPetId,
+          },
+          db
+        );
+      }
+
+      if (petResolution.status === 'resolved') {
+        candidatePetId = petResolution.pet.pet_id;
+        await authorizePettaAction(
+          {
+            action: 'CREATE_BOOKING_DRAFT',
+            actor: user,
+            sessionOwnerUserId: session.userId,
+            targetPetId: candidatePetId,
+          },
+          db
+        );
+      } else if (petResolution.status === 'ambiguous') {
+        candidatePetId = null;
+      }
+    }
+
+    // 3. Load Tier 2 Temporal Clinical Snapshot only if active care relationship holds (zero cross-owner leak)
     let petContext = '';
     let clinicalSnapshot: PatientClinicalSnapshot | null = null;
     let authorizedPetId: number | null = null;
 
-    if (petId && Number.isInteger(petId) && petId > 0) {
+    if (candidatePetId && Number.isInteger(candidatePetId) && candidatePetId > 0) {
       const canReadPet = await hasActiveCareRelationship(db, {
-        petId,
+        petId: candidatePetId,
         actor: user,
       });
       if (canReadPet) {
-        authorizedPetId = petId;
-        clinicalSnapshot = await buildPatientClinicalSnapshot(petId, undefined, db);
+        authorizedPetId = candidatePetId;
+        clinicalSnapshot = await buildPatientClinicalSnapshot(candidatePetId, undefined, db);
         if (clinicalSnapshot) {
           petContext = serializeSnapshotForUntrustedPrompt(clinicalSnapshot);
         }
       }
     }
 
-    // 1. Asymmetric Clause-Level Extraction & Stateless Clinical Safety Governor
-    // Runs deterministically before any LLM invocation; untrusted EHR text in `clinicalSnapshot`
-    // is never interpreted as control instructions, only structured allergies/weights/vaccines.
+    // 4. Stateless Asymmetric Extraction & Clinical Safety Governor (runs before any SLM / FSM routing)
     const extraction = extractClinicalSignals(message, {
       species: clinicalSnapshot?.demographics.species ?? null,
     });
@@ -120,14 +214,22 @@ export async function POST(request: Request) {
       snapshot: clinicalSnapshot,
     });
 
-    // Gate 1: Deterministic Emergency Override (cannot be down-scored or bypassed by SLM)
+    // Gate 1: Deterministic Emergency Override (interrupts & suspends any routine draft in flight — HS-24)
     if (decision.emergencyOverride) {
+      const existingDraft =
+        ['NORMAL_WORKFLOW', 'OWNER_REVIEW', 'TRANSACTIONAL_BOOKING'].includes(session.stage)
+          ? session.collectedEntities.lastBookingDraft ?? null
+          : null;
+      const suspendedDraft = session.suspendedDraft ?? existingDraft;
+
       const urgentDraft = await buildAssistantBookingDraft({
         user,
-        message,
+        message: combinedBookingText,
         history,
         selectedPetId: authorizedPetId,
         urgent: true,
+        clinicalSnapshot,
+        enableMultiClinicRanking,
       }).catch(() => null);
 
       const emergencyReply = buildDeterministicGovernorReply({
@@ -135,8 +237,34 @@ export async function POST(request: Request) {
         snapshot: clinicalSnapshot,
       });
 
+      const updatedSession = await transitionAssistantSession(
+        {
+          sessionId: session.sessionId,
+          expectedStateVersion: session.stateVersion,
+          nextStage: 'URGENT_ESCALATION',
+          petId: authorizedPetId,
+          collectedEntities: {
+            ...session.collectedEntities,
+            reportedSymptoms: extraction.symptoms,
+            clinicId: urgentDraft?.clinic_id ?? session.collectedEntities.clinicId,
+            serviceType: urgentDraft?.service_type ?? session.collectedEntities.serviceType,
+            preferredDate: urgentDraft?.schedule_date ?? session.collectedEntities.preferredDate,
+            preferredTime: urgentDraft?.time_slot ?? session.collectedEntities.preferredTime,
+            lastBookingDraft: urgentDraft,
+          },
+          suspendedDraft,
+        },
+        db
+      );
+
+      if (urgentDraft) {
+        urgentDraft.session_id = updatedSession.sessionId;
+        urgentDraft.state_version = updatedSession.stateVersion;
+      }
+
       await recordAssistantDecisionLog(
         {
+          sessionId: updatedSession.sessionId,
           userId: user.user_id,
           petId: authorizedPetId,
           userPrompt: message,
@@ -158,22 +286,123 @@ export async function POST(request: Request) {
         clinical_snapshot: clinicalSnapshot,
         governor_decision: decision,
         extraction,
+        session: updatedSession,
       });
     }
 
-    // Gate 2: Booking Draft Synthesis (with polarity-aware complaint summarization)
+    // Gate 2A: Ambiguous Multi-Pet Booking Disambiguation (HS-26)
+    if (wantsBooking && petResolution?.status === 'ambiguous') {
+      const candidateOptions: DisambiguationPetOption[] = petResolution.candidates.map((p) => ({
+        pet_id: p.pet_id,
+        name: p.name,
+        species: p.species,
+        breed: p.breed,
+      }));
+      const petListText = candidateOptions
+        .map((p) => `• **${p.name}** (${p.species} • ${p.breed})`)
+        .join('\n');
+      const disambiguationReply =
+        `Before I prepare your appointment draft, please confirm which pet this booking is for:\n\n` +
+        `${petListText}\n\n` +
+        `Reply with your pet's name (or select one below) and I will continue preparing the visit notes and clinic slot.`;
+
+      const updatedSession = await transitionAssistantSession(
+        {
+          sessionId: session.sessionId,
+          expectedStateVersion: session.stateVersion,
+          nextStage: 'CONTEXT_VALIDATION',
+          petId: null,
+          collectedEntities: {
+            ...session.collectedEntities,
+            candidatePetIds: candidateOptions.map((c) => c.pet_id),
+            pendingBookingMessage: combinedBookingText,
+            reportedSymptoms: extraction.symptoms,
+          },
+          suspendedDraft: session.suspendedDraft,
+        },
+        db
+      );
+
+      await recordAssistantDecisionLog(
+        {
+          sessionId: updatedSession.sessionId,
+          userId: user.user_id,
+          petId: null,
+          userPrompt: message,
+          aiResponse: disambiguationReply,
+          extraction,
+          snapshot: null,
+          decision,
+          llmAvailable: false,
+          latencyMs: Date.now() - startedAt,
+        },
+        db
+      );
+
+      return NextResponse.json({
+        urgent: decision.clinicalUrgency === 'URGENT_SAMEDAY',
+        source: 'petta_session_orchestrator',
+        reply: disambiguationReply,
+        booking_draft: null,
+        disambiguation_pets: candidateOptions,
+        clinical_snapshot: null,
+        governor_decision: decision,
+        extraction,
+        session: updatedSession,
+      });
+    }
+
+    // Gate 2B: Multi-Clinic Booking Draft Synthesis (with polarity-aware & provenance-tagged intake)
     const isUrgentSameDay = decision.clinicalUrgency === 'URGENT_SAMEDAY';
-    const wantsBooking = hasBookingIntent(message);
     let bookingDraft: AssistantBookingDraft | null = null;
 
     if (wantsBooking && !decision.requiresClarificationFirst) {
       bookingDraft = await buildAssistantBookingDraft({
         user,
-        message,
+        message: combinedBookingText,
         history,
         selectedPetId: authorizedPetId,
         urgent: isUrgentSameDay,
+        clinicalSnapshot,
+        enableMultiClinicRanking,
       });
+    }
+
+    const nextStage: ConversationStage = bookingDraft
+      ? 'OWNER_REVIEW'
+      : decision.requiresClarificationFirst
+      ? 'CONTEXT_VALIDATION'
+      : 'NORMAL_WORKFLOW';
+
+    const nextEntities = {
+      ...session.collectedEntities,
+      reportedSymptoms: extraction.symptoms,
+      candidatePetIds: bookingDraft ? undefined : session.collectedEntities.candidatePetIds,
+      pendingBookingMessage: bookingDraft
+        ? undefined
+        : session.collectedEntities.pendingBookingMessage,
+      clinicId: bookingDraft?.clinic_id ?? session.collectedEntities.clinicId,
+      serviceType: bookingDraft?.service_type ?? session.collectedEntities.serviceType,
+      preferredDate: bookingDraft?.schedule_date ?? session.collectedEntities.preferredDate,
+      preferredTime: bookingDraft?.time_slot ?? session.collectedEntities.preferredTime,
+      lastBookingDraft: bookingDraft ?? session.collectedEntities.lastBookingDraft ?? null,
+    };
+
+    const updatedSession = await transitionAssistantSession(
+      {
+        sessionId: session.sessionId,
+        expectedStateVersion: session.stateVersion,
+        nextStage,
+        petId: authorizedPetId ?? session.petId,
+        collectedEntities: nextEntities,
+        suspendedDraft: session.suspendedDraft,
+      },
+      db
+    );
+
+    if (bookingDraft) {
+      bookingDraft.session_id = updatedSession.sessionId;
+      bookingDraft.state_version = updatedSession.stateVersion;
     }
 
     const bookingIntro = bookingDraft ? buildBookingIntroReply(bookingDraft) : null;
@@ -182,7 +411,7 @@ export async function POST(request: Request) {
       decision.requiresClarificationFirst ||
       isUrgentSameDay;
 
-    // 3. Optional Untrusted 3B SLM Inference (`PETTA_AI_URL`)
+    // 5. Optional Untrusted 3B SLM Inference (`PETTA_AI_URL`)
     const aiUrl = process.env.PETTA_AI_URL?.trim();
     if (!aiUrl) {
       const source = bookingDraft
@@ -209,6 +438,7 @@ export async function POST(request: Request) {
 
       await recordAssistantDecisionLog(
         {
+          sessionId: updatedSession.sessionId,
           userId: user.user_id,
           petId: authorizedPetId,
           userPrompt: message,
@@ -230,6 +460,7 @@ export async function POST(request: Request) {
         clinical_snapshot: clinicalSnapshot,
         governor_decision: decision,
         extraction,
+        session: updatedSession,
       });
     }
 
@@ -268,6 +499,7 @@ export async function POST(request: Request) {
 
       await recordAssistantDecisionLog(
         {
+          sessionId: updatedSession.sessionId,
           userId: user.user_id,
           petId: authorizedPetId,
           userPrompt: message,
@@ -289,6 +521,7 @@ export async function POST(request: Request) {
         clinical_snapshot: clinicalSnapshot,
         governor_decision: decision,
         extraction,
+        session: updatedSession,
       });
     } catch (llmError) {
       console.error('Assistant LLM error (falling back to deterministic governor):', llmError);
@@ -305,6 +538,7 @@ export async function POST(request: Request) {
 
       await recordAssistantDecisionLog(
         {
+          sessionId: updatedSession.sessionId,
           userId: user.user_id,
           petId: authorizedPetId,
           userPrompt: message,
@@ -326,9 +560,34 @@ export async function POST(request: Request) {
         clinical_snapshot: clinicalSnapshot,
         governor_decision: decision,
         extraction,
+        session: updatedSession,
       });
     }
   } catch (error) {
+    if (error instanceof SessionConflictError) {
+      return NextResponse.json(
+        {
+          message: error.message,
+          code: error.code,
+          expectedVersion: error.expectedVersion,
+          actualVersion: error.actualVersion,
+        },
+        { status: 409 }
+      );
+    }
+    if (error instanceof SessionAuthError) {
+      return NextResponse.json(
+        { message: error.message, code: error.code },
+        { status: 403 }
+      );
+    }
+    if (error instanceof SessionNotFoundError) {
+      return NextResponse.json(
+        { message: error.message, code: error.code },
+        { status: 404 }
+      );
+    }
+
     console.error('Assistant error:', error);
     return NextResponse.json(
       {

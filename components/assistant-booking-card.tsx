@@ -38,6 +38,9 @@ interface AssistantBookingCardProps {
   pets: Pet[];
   clinics: Clinic[];
   urgent?: boolean;
+  sessionId?: string | null;
+  stateVersion?: number | null;
+  onBookingConfirmed?: (appt: Appointment) => void;
 }
 
 export function AssistantBookingCard({
@@ -45,6 +48,9 @@ export function AssistantBookingCard({
   pets,
   clinics,
   urgent = false,
+  sessionId = null,
+  stateVersion = null,
+  onBookingConfirmed,
 }: AssistantBookingCardProps) {
   const queryClient = useQueryClient();
 
@@ -75,8 +81,13 @@ export function AssistantBookingCard({
     enabled: !isOriginalClinicAndDate && Boolean(clinicId) && Boolean(scheduleDate),
   });
 
+  const matchingAlternative = draft.ranked_alternatives?.find(
+    (alt) => String(alt.clinicId) === clinicId && alt.scheduleDate === scheduleDate
+  );
   const slots: ClinicSlotAvailability[] = isOriginalClinicAndDate
     ? draft.available_slots
+    : matchingAlternative
+    ? matchingAlternative.availableSlots
     : liveSlotPayload?.slots ?? [];
   const openSlots = slots.filter((s) => s.available);
 
@@ -119,6 +130,16 @@ export function AssistantBookingCard({
     onSuccess: (created) => {
       setErrorMsg(null);
       setConfirmedAppt(created);
+      if (sessionId && stateVersion) {
+        void api
+          .patch(`/assistant/sessions/${sessionId}`, {
+            action: 'MARK_COMPLETED',
+            state_version: stateVersion,
+            appt_id: created.appt_id,
+          })
+          .catch(() => {});
+      }
+      onBookingConfirmed?.(created);
       queryClient.invalidateQueries({ queryKey: ['my-appointments'] });
       queryClient.invalidateQueries({ queryKey: ['clinic-appointments'] });
       queryClient.invalidateQueries({ queryKey: ['clinic-slots'] });
@@ -213,6 +234,40 @@ export function AssistantBookingCard({
         <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">
           {draft.date_adjusted_note}
         </p>
+      )}
+
+      {draft.ranking_rationale && (
+        <div className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-[10px] text-slate-600 space-y-1.5">
+          <div>
+            <span className="font-semibold text-slate-700">Clinic Ranking Match:</span>{' '}
+            {draft.ranking_rationale}
+          </div>
+          {draft.ranked_alternatives && draft.ranked_alternatives.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-slate-500">Verified Alternatives:</span>
+              {draft.ranked_alternatives.map((alt) => (
+                <button
+                  key={`${alt.clinicId}-${alt.scheduleDate}-${alt.timeSlot}`}
+                  type="button"
+                  onClick={() => {
+                    setClinicId(String(alt.clinicId));
+                    setServiceType(alt.serviceType);
+                    setScheduleDate(alt.scheduleDate);
+                    setTimeSlot(alt.timeSlot);
+                    setErrorMsg(null);
+                  }}
+                  className={
+                    String(alt.clinicId) === clinicId
+                      ? 'rounded-full border border-emerald-400 bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-800 cursor-pointer'
+                      : 'rounded-full border border-slate-200 bg-white hover:bg-emerald-50 px-2 py-0.5 text-[10px] text-slate-700 cursor-pointer'
+                  }
+                >
+                  {alt.clinicName} ({alt.scheduleDate} • {alt.timeSlotLabel})
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
       )}
 
       {errorMsg && (

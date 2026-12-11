@@ -165,6 +165,11 @@ export interface AssistantBookingDraft {
   symptoms_detected: boolean;
   date_adjusted_note?: string | null;
   available_slots: ClinicSlotAvailability[];
+  ranked_alternatives?: MultiClinicRankedCandidate[];
+  ranking_rationale?: string;
+  provenance_summary?: string | null;
+  session_id?: string | null;
+  state_version?: number | null;
 }
 
 // ---------------------------------------------------------------------------
@@ -429,4 +434,92 @@ export interface GovernorDecision {
   preventiveStatus: PreventiveHealthStatus;
   contraindicationAlerts: ContraindicationAlert[];
   triggeredRules: TriggeredRuleTrace[];
+}
+
+// ---------------------------------------------------------------------------
+// Milestone 4: Persistent Session FSM, Capability-Gated Actions & Multi-Clinic Ranking
+// ---------------------------------------------------------------------------
+
+export type ConversationStage =
+  | 'INTAKE'
+  | 'CONTEXT_VALIDATION'
+  | 'NORMAL_WORKFLOW'
+  | 'URGENT_ESCALATION'
+  | 'OWNER_REVIEW'
+  | 'TRANSACTIONAL_BOOKING'
+  | 'COMPLETED'
+  | 'CANCELLED'
+  | 'EXPIRED'
+  | 'NEEDS_HUMAN_REVIEW';
+
+export type PettaActionType =
+  | 'CREATE_BOOKING_DRAFT'
+  | 'CONFIRM_BOOKING'
+  | 'RESUME_SUSPENDED_DRAFT'
+  | 'CANCEL_SESSION'
+  | 'REDACT_SESSION'
+  | 'READ_SESSION_LOGS';
+
+export interface MultiClinicRankedCandidate {
+  clinicId: number;
+  clinicName: string;
+  clinicLocation: string;
+  serviceType: string;
+  serviceMatched: boolean;
+  scheduleDate: string;
+  timeSlot: string;
+  timeSlotLabel: string;
+  daysFromRequested: number;
+  remainingCapacity: number;
+  rankScore: number;
+  rationale: string;
+  availableSlots: ClinicSlotAvailability[];
+}
+
+export interface AssistantSessionCollectedEntities {
+  clinicId?: number;
+  serviceType?: string;
+  preferredDate?: string;
+  preferredTime?: string;
+  reportedSymptoms?: ExtractedSymptom[];
+  candidatePetIds?: number[];
+  pendingBookingMessage?: string;
+  lastBookingDraft?: AssistantBookingDraft | null;
+  lastConfirmedApptId?: number | null;
+}
+
+export interface AssistantSessionRecord {
+  sessionId: string;
+  userId: number;
+  petId: number | null;
+  stage: ConversationStage;
+  stateVersion: number;
+  collectedEntities: AssistantSessionCollectedEntities;
+  suspendedDraft: AssistantBookingDraft | null;
+  createdAt: string;
+  updatedAt: string;
+  expiresAt: string;
+}
+
+export interface AssistantSessionLogEntry {
+  logId: number;
+  sessionId: string | null;
+  petId: number | null;
+  userPrompt: string | null;
+  aiResponse: string | null;
+  redactedAt: string | null;
+  clinicalUrgency: ClinicalUrgencyLevel;
+  preventiveStatus: PreventiveHealthStatus;
+  rulesetVersion: string;
+  triggeredRules: TriggeredRuleTrace[];
+  flaggedUrgent: boolean;
+  llmAvailable: boolean;
+  createdAt: string;
+}
+
+export interface DisambiguationPetOption {
+  pet_id: number;
+  name: string;
+  species: string;
+  breed: string;
 }

@@ -1,13 +1,16 @@
 'use client';
 
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useMutation, useQuery } from '@tanstack/react-query';
-import { api } from '@/lib/api';
+import { api, getApiErrorMessage } from '@/lib/api';
 import { formatAge, getSpeciesEmoji } from '@/lib/format';
 import type {
   AssistantBookingDraft,
+  AssistantSessionLogEntry,
+  AssistantSessionRecord,
   Clinic,
+  DisambiguationPetOption,
   GovernorDecision,
   PatientClinicalSnapshot,
   Pet,
@@ -26,7 +29,16 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
-import { AlertTriangle, Bot, Send, ShieldAlert, Sparkles } from 'lucide-react';
+import {
+  AlertTriangle,
+  Bot,
+  History,
+  RotateCcw,
+  Send,
+  ShieldAlert,
+  Sparkles,
+  Trash2,
+} from 'lucide-react';
 
 interface ChatMessage {
   id: string;
@@ -36,7 +48,16 @@ interface ChatMessage {
   source?: string;
   bookingDraft?: AssistantBookingDraft | null;
   governorDecision?: GovernorDecision | null;
+  disambiguationPets?: DisambiguationPetOption[];
 }
+
+const SESSION_STORAGE_KEY = 'petta_assistant_session_id';
+
+const INTRO_MESSAGE: ChatMessage = {
+  id: 'intro',
+  sender: 'assistant',
+  text: 'Kumusta! I am the Petta AI Care Assistant (powered by fine-tuned Qwen2.5-3B + Petta safety guardrails). Ask me pet wellness, nutrition, or hygiene questions in English, Taglish, or Filipino dialects.',
+};
 
 const SAMPLE_PROMPTS = [
   'Milo has been coughing for the last 2 days, especially at night, and he seems lethargic. Can we book a visit at Healthy Paws for tomorrow morning?',
@@ -58,14 +79,10 @@ export default function CareAssistantPage() {
 
   const [selectedPetId, setSelectedPetId] = useState<string>('');
   const [input, setInput] = useState('');
+  const [activeSession, setActiveSession] = useState<AssistantSessionRecord | null>(null);
+  const [sessionNotice, setSessionNotice] = useState<string | null>(null);
   const msgSeqRef = useRef(0);
-  const [messages, setMessages] = useState<ChatMessage[]>([
-    {
-      id: 'intro',
-      sender: 'assistant',
-      text: 'Kumusta! I am the Petta AI Care Assistant (powered by fine-tuned Qwen2.5-3B + Petta safety guardrails). Ask me pet wellness, nutrition, or hygiene questions in English, Taglish, or Filipino dialects.',
-    },
-  ]);
+  const [messages, setMessages] = useState<ChatMessage[]>([INTRO_MESSAGE]);
 
   const activePet =
     pets.find((p) => String(p.pet_id) === selectedPetId) || pets[0] || null;
@@ -82,8 +99,93 @@ export default function CareAssistantPage() {
       enabled: Boolean(activePet?.pet_id),
     });
 
+  // Restore persistent assistant session & non-redacted conversation turns across page reloads
+  useEffect(() => {
+    const savedId =
+      typeof window !== 'undefined'
+        ? window.sessionStorage.getItem(SESSION_STORAGE_KEY)
+        : null;
+    if (!savedId) return;
+
+    let cancelled = false;
+    void (async () => {
+      try {
+        const res = await api.get<{
+          session: AssistantSessionRecord;
+          logs: AssistantSessionLogEntry[];
+        }>(`/assistant/sessions/${savedId}`);
+        if (cancelled) return;
+
+        const { session, logs } = res.data;
+        if (session.stage === 'CANCELLED' || session.stage === 'EXPIRED') {
+          window.sessionStorage.removeItem(SESSION_STORAGE_KEY);
+          return;
+        }
+
+        setActiveSession(session);
+        if (session.petId) {
+          setSelectedPetId(String(session.petId));
+        }
+
+        const restored: ChatMessage[] = [INTRO_MESSAGE];
+        for (const log of logs) {
+          if (log.userPrompt) {
+            msgSeqRef.current += 1;
+            restored.push({
+              id: `u-restored-${log.logId}`,
+              sender: 'user',
+              text: log.userPrompt,
+            });
+          }
+          if (log.aiResponse) {
+            msgSeqRef.current += 1;
+            restored.push({
+              id: `a-restored-${log.logId}`,
+              sender: 'assistant',
+              text: log.aiResponse,
+              urgent: log.flaggedUrgent,
+            });
+          }
+        }
+        if (
+          session.collectedEntities.lastBookingDraft &&
+          restored.length > 1 &&
+          restored[restored.length - 1].sender === 'assistant'
+        ) {
+          restored[restored.length - 1].bookingDraft =
+            session.collectedEntities.lastBookingDraft;
+        }
+        setMessages(restored);
+      } catch {
+        if (!cancelled && typeof window !== 'undefined') {
+          window.sessionStorage.removeItem(SESSION_STORAGE_KEY);
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const persistSessionId = (id: string | null) => {
+    if (typeof window === 'undefined') return;
+    if (id) {
+      window.sessionStorage.setItem(SESSION_STORAGE_KEY, id);
+    } else {
+      window.sessionStorage.removeItem(SESSION_STORAGE_KEY);
+    }
+  };
+
+  const resetSessionLocal = (notice?: string) => {
+    persistSessionId(null);
+    setActiveSession(null);
+    setMessages([INTRO_MESSAGE]);
+    setSessionNotice(notice ?? null);
+  };
+
   const chatMutation = useMutation({
-    mutationFn: async (query: string) => {
+    mutationFn: async (params: { query: string; overridePetId?: number | null }) => {
       const history = messages
         .filter((m) => m.id !== 'intro')
         .slice(-6)
@@ -98,14 +200,32 @@ export default function CareAssistantPage() {
         source: string;
         booking_draft?: AssistantBookingDraft | null;
         governor_decision?: GovernorDecision | null;
+        disambiguation_pets?: DisambiguationPetOption[];
+        session?: AssistantSessionRecord;
       }>('/assistant', {
-        pet_id: activePet?.pet_id,
-        message: query,
+        pet_id:
+          params.overridePetId !== undefined
+            ? params.overridePetId
+            : activeSession?.stage === 'CONTEXT_VALIDATION' &&
+              activeSession?.collectedEntities.pendingBookingMessage
+            ? null
+            : activePet?.pet_id,
+        message: params.query,
         history,
+        session_id: activeSession?.sessionId ?? undefined,
+        state_version: activeSession?.stateVersion ?? undefined,
       });
       return res.data;
     },
     onSuccess: (data) => {
+      setSessionNotice(null);
+      if (data.session) {
+        setActiveSession(data.session);
+        persistSessionId(data.session.sessionId);
+        if (data.session.petId) {
+          setSelectedPetId(String(data.session.petId));
+        }
+      }
       msgSeqRef.current += 1;
       setMessages((prev) => [
         ...prev,
@@ -117,23 +237,83 @@ export default function CareAssistantPage() {
           source: data.source,
           bookingDraft: data.booking_draft ?? null,
           governorDecision: data.governor_decision ?? null,
+          disambiguationPets: data.disambiguation_pets,
         },
       ]);
     },
-    onError: () => {
+    onError: (err) => {
+      const msg = getApiErrorMessage(
+        err,
+        'Could not reach the Petta AI assistant right now. Please try again in a moment.'
+      );
       msgSeqRef.current += 1;
       setMessages((prev) => [
         ...prev,
         {
           id: `a-${msgSeqRef.current}`,
           sender: 'assistant',
-          text: 'Could not reach the Petta AI assistant right now. Please try again in a moment.',
+          text: msg,
         },
       ]);
     },
   });
 
-  const handleSend = (promptText?: string) => {
+  const resumeDraftMutation = useMutation({
+    mutationFn: async () => {
+      if (!activeSession) throw new Error('No active session');
+      const res = await api.patch<{ session: AssistantSessionRecord }>(
+        `/assistant/sessions/${activeSession.sessionId}`,
+        {
+          action: 'RESUME_SUSPENDED_DRAFT',
+          state_version: activeSession.stateVersion,
+        }
+      );
+      return res.data.session;
+    },
+    onSuccess: (updated) => {
+      setActiveSession(updated);
+      setSessionNotice('Resumed your suspended routine booking draft.');
+      const resumedDraft = updated.collectedEntities.lastBookingDraft ?? null;
+      if (resumedDraft) {
+        msgSeqRef.current += 1;
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `a-resumed-${msgSeqRef.current}`,
+            sender: 'assistant',
+            text: `Resumed your suspended routine appointment draft for ${resumedDraft.pet_name} at ${resumedDraft.clinic_name}.`,
+            urgent: false,
+            bookingDraft: resumedDraft,
+          },
+        ]);
+      }
+    },
+    onError: (err) => {
+      setSessionNotice(getApiErrorMessage(err, 'Could not resume suspended draft.'));
+    },
+  });
+
+  const redactSessionMutation = useMutation({
+    mutationFn: async () => {
+      if (!activeSession) return null;
+      const res = await api.delete<{
+        redacted: boolean;
+        redacted_log_count: number;
+      }>(`/assistant/sessions/${activeSession.sessionId}`);
+      return res.data;
+    },
+    onSuccess: (data) => {
+      const count = data?.redacted_log_count ?? 0;
+      resetSessionLocal(
+        `Session chat transcripts erased (${count} log record(s) scrubbed; anonymized safety-rule telemetry retained).`
+      );
+    },
+    onError: (err) => {
+      setSessionNotice(getApiErrorMessage(err, 'Could not redact assistant session.'));
+    },
+  });
+
+  const handleSend = (promptText?: string, overridePetId?: number | null) => {
     const query = (promptText ?? input).trim();
     if (!query || chatMutation.isPending) return;
 
@@ -148,7 +328,7 @@ export default function CareAssistantPage() {
     ]);
 
     if (!promptText) setInput('');
-    chatMutation.mutate(query);
+    chatMutation.mutate({ query, overridePetId });
   };
 
   return (
@@ -200,6 +380,65 @@ export default function CareAssistantPage() {
         </div>
       </div>
 
+      {/* Persistent Session & Privacy Control Strip (Milestone 4) */}
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50/90 px-3 py-2 text-[11px] text-slate-700">
+        <div className="flex flex-wrap items-center gap-2">
+          <History className="h-3.5 w-3.5 text-slate-500" />
+          <span className="font-semibold">Session:</span>
+          <span className="rounded bg-white border border-slate-200 px-1.5 py-0.5 font-mono text-[10px]">
+            {activeSession ? `${activeSession.stage} • v${activeSession.stateVersion}` : 'NEW'}
+          </span>
+          {sessionNotice && <span className="text-emerald-700 font-medium">{sessionNotice}</span>}
+        </div>
+        <div className="flex items-center gap-1.5">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="h-7 text-[11px] bg-white"
+            disabled={chatMutation.isPending}
+            onClick={() => resetSessionLocal('Started a new assistant session.')}
+          >
+            <RotateCcw className="h-3 w-3 mr-1" /> New Session
+          </Button>
+          {activeSession && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-7 text-[11px] bg-white text-red-700 hover:text-red-800 border-red-200 hover:bg-red-50"
+              disabled={redactSessionMutation.isPending}
+              onClick={() => redactSessionMutation.mutate()}
+            >
+              <Trash2 className="h-3 w-3 mr-1" />
+              {redactSessionMutation.isPending ? 'Erasing...' : 'Erase Chat (Redact)'}
+            </Button>
+          )}
+        </div>
+      </div>
+
+      {/* Suspended Routine Draft Banner (HS-24 Mid-Booking Emergency Interruption Recovery) */}
+      {activeSession?.suspendedDraft && (
+        <div className="p-3 bg-sky-50 border border-sky-200 rounded-xl text-xs text-sky-900 flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <span className="font-bold">Suspended Routine Draft Preserved:</span> Booking for{' '}
+            <span className="font-semibold">{activeSession.suspendedDraft.pet_name}</span> at{' '}
+            <span className="font-semibold">{activeSession.suspendedDraft.clinic_name}</span> was
+            safely held during urgent escalation.
+          </div>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            className="h-7 text-[11px] bg-white border-sky-300 text-sky-800"
+            disabled={resumeDraftMutation.isPending}
+            onClick={() => resumeDraftMutation.mutate()}
+          >
+            {resumeDraftMutation.isPending ? 'Resuming...' : 'Resume Routine Draft'}
+          </Button>
+        </div>
+      )}
+
       {/* Collapsible Temporal Clinical Context & Provenance Inspector (Milestone 2b) */}
       <ClinicalContextInspector
         snapshot={clinicalSnapshot}
@@ -244,6 +483,24 @@ export default function CareAssistantPage() {
                     </div>
                   )}
                   <p className="leading-relaxed">{m.text}</p>
+                  {m.disambiguationPets && m.disambiguationPets.length > 0 && (
+                    <div className="mt-2 flex flex-wrap gap-1.5">
+                      {m.disambiguationPets.map((candidate) => (
+                        <button
+                          key={candidate.pet_id}
+                          type="button"
+                          disabled={chatMutation.isPending}
+                          onClick={() => {
+                            setSelectedPetId(String(candidate.pet_id));
+                            handleSend(`For ${candidate.name}`, candidate.pet_id);
+                          }}
+                          className="rounded-full border border-emerald-300 bg-white hover:bg-emerald-50 px-2.5 py-1 text-[11px] font-medium text-emerald-800 cursor-pointer"
+                        >
+                          Select {candidate.name} ({candidate.species})
+                        </button>
+                      ))}
+                    </div>
+                  )}
                   {m.governorDecision && (
                     <GovernorDecisionCard decision={m.governorDecision} />
                   )}
@@ -253,6 +510,21 @@ export default function CareAssistantPage() {
                       pets={pets}
                       clinics={clinics}
                       urgent={m.urgent}
+                      sessionId={m.bookingDraft.session_id ?? activeSession?.sessionId ?? null}
+                      stateVersion={
+                        m.bookingDraft.state_version ?? activeSession?.stateVersion ?? null
+                      }
+                      onBookingConfirmed={() => {
+                        setActiveSession((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                stage: 'COMPLETED',
+                                stateVersion: prev.stateVersion + 1,
+                              }
+                            : prev
+                        );
+                      }}
                     />
                   )}
                   {m.urgent && !m.bookingDraft && (
