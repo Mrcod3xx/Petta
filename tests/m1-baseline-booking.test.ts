@@ -1,14 +1,16 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 
-process.env.PETTA_SQLITE_PATH = ':memory:';
-delete process.env.DATABASE_URL;
-delete process.env.PETTA_AI_URL;
-
 import { POST as assistantPost } from '@/app/api/assistant/route';
 import { createSession } from '@/lib/auth';
-import { getDb, resetDbForTests, resolveSqliteTargetPath } from '@/lib/db';
+import {
+  assertTestEnvironment,
+  getDb,
+  resetDbForTests,
+  resolveSqliteTargetPath,
+} from '@/lib/db';
 import {
   AppointmentConflictError,
   createTransactionalAppointment,
@@ -20,12 +22,21 @@ import {
 } from '@/lib/services/assistant-booking';
 import type { Appointment, Pet, User } from '@/types';
 
-describe('Milestone 1 Baseline: Merged feat/agentic-ai Conversational Booking & Characterization Harness', () => {
+const mutableEnv = process.env as Record<string, string | undefined>;
+
+describe('Milestone 1.1 Baseline: Merged feat/agentic-ai Conversational Booking & Characterization Harness', () => {
   let ownerUser: User;
   let ownerToken: string;
   let ownerPets: Pet[];
 
   before(async () => {
+    assert.equal(process.env.NODE_ENV, 'test', 'Expected preload hook to force NODE_ENV=test');
+    assert.equal(
+      process.env.PETTA_SQLITE_PATH,
+      ':memory:',
+      'Expected preload hook to isolate PETTA_SQLITE_PATH=:memory: prior to ESM imports'
+    );
+
     await resetDbForTests();
     const db = await getDb();
 
@@ -46,24 +57,72 @@ describe('Milestone 1 Baseline: Merged feat/agentic-ai Conversational Booking & 
   });
 
   after(async () => {
+    mutableEnv.NODE_ENV = 'test';
+    mutableEnv.PETTA_SQLITE_PATH = ':memory:';
     await resetDbForTests();
   });
 
-  it('preserves default data/petta.db path when unset and blocks resetDbForTests() outside NODE_ENV=test', async () => {
-    const expectedDefault = path.join(process.cwd(), 'data', 'petta.db');
-    assert.equal(resolveSqliteTargetPath(undefined), expectedDefault);
-    assert.equal(resolveSqliteTargetPath(''), expectedDefault);
-    assert.equal(resolveSqliteTargetPath('   '), expectedDefault);
-    assert.equal(resolveSqliteTargetPath(':memory:'), ':memory:');
+  it('forces NODE_ENV=test via preload even when parent shell sets NODE_ENV=production', () => {
+    const out = execFileSync(
+      process.execPath,
+      [
+        '--import',
+        './tests/register-ts-paths.mjs',
+        '-e',
+        'process.stdout.write(`${process.env.NODE_ENV}|${process.env.PETTA_SQLITE_PATH}`)',
+      ],
+      {
+        cwd: process.cwd(),
+        env: {
+          ...process.env,
+          NODE_ENV: 'production',
+          PETTA_SQLITE_PATH: '',
+        },
+        encoding: 'utf8',
+      }
+    );
+    assert.equal(out, 'test|:memory:');
+  });
 
-    await assert.rejects(
-      () => resetDbForTests('production'),
-      /restricted to NODE_ENV=test/i
-    );
-    await assert.rejects(
-      () => resetDbForTests('development'),
-      /restricted to NODE_ENV=test/i
-    );
+  it('resolves default data/petta.db when PETTA_SQLITE_PATH is unset in real process.env and blocks zero-arg resetDbForTests() outside NODE_ENV=test', async () => {
+    const expectedDefault = path.join(process.cwd(), 'data', 'petta.db');
+
+    // 1. Test zero-argument runtime behavior with PETTA_SQLITE_PATH genuinely removed from process.env
+    const originalSqlitePath = mutableEnv.PETTA_SQLITE_PATH;
+    try {
+      delete mutableEnv.PETTA_SQLITE_PATH;
+      assert.equal(resolveSqliteTargetPath(), expectedDefault);
+
+      mutableEnv.PETTA_SQLITE_PATH = '   ';
+      assert.equal(resolveSqliteTargetPath(), expectedDefault);
+
+      mutableEnv.PETTA_SQLITE_PATH = ':memory:';
+      assert.equal(resolveSqliteTargetPath(), ':memory:');
+    } finally {
+      if (originalSqlitePath === undefined) {
+        delete mutableEnv.PETTA_SQLITE_PATH;
+      } else {
+        mutableEnv.PETTA_SQLITE_PATH = originalSqlitePath;
+      }
+    }
+
+    // Also test pure env-object helper directly
+    assert.equal(resolveSqliteTargetPath({}), expectedDefault);
+
+    // 2. Verify resetDbForTests accepts zero override arguments and checks real process.env.NODE_ENV
+    assert.equal(resetDbForTests.length, 0, 'resetDbForTests must not accept caller override parameters');
+    assert.throws(() => assertTestEnvironment({ NODE_ENV: 'production' }), /restricted to NODE_ENV=test/i);
+
+    const originalNodeEnv = mutableEnv.NODE_ENV;
+    try {
+      mutableEnv.NODE_ENV = 'production';
+      await assert.rejects(() => resetDbForTests(), /restricted to NODE_ENV=test/i);
+
+      mutableEnv.NODE_ENV = 'development';
+      await assert.rejects(() => resetDbForTests(), /restricted to NODE_ENV=test/i);
+    } finally {
+      mutableEnv.NODE_ENV = originalNodeEnv;
+    }
 
     // Confirm persistent :memory: connection survived blocked reset attempts
     const db = await getDb();
@@ -134,7 +193,7 @@ describe('Milestone 1 Baseline: Merged feat/agentic-ai Conversational Booking & 
     assert.match(routine.chiefComplaint, /Routine annual booster renewal/i);
   });
 
-  it('verifies DB row state before commit, after commit, and after 409 duplicate rollback', async () => {
+  it('verifies DB row state before commit, after commit, and no-extra-row invariant after 409 duplicate rejection', async () => {
     const db = await getDb();
     const targetPet = ownerPets[0];
     const draft = await buildAssistantBookingDraft({
@@ -196,7 +255,7 @@ describe('Milestone 1 Baseline: Merged feat/agentic-ai Conversational Booking & 
     );
     assert.equal(totalAfterFirst, totalBefore + 1);
 
-    // Duplicate booking for same pet + date + slot must reject with 409 AND leave row count unchanged
+    // Duplicate booking for same pet + date + slot must reject with 409 AND create zero extra rows
     await assert.rejects(
       () =>
         createTransactionalAppointment(
@@ -216,7 +275,7 @@ describe('Milestone 1 Baseline: Merged feat/agentic-ai Conversational Booking & 
     assert.equal(
       await countMatchingRows(),
       1,
-      'Expected matching appointment count to remain 1 after 409 duplicate rollback'
+      'Expected matching appointment count to remain 1 after 409 duplicate conflict rejection'
     );
     const totalAfterDuplicate = Number(
       (await db.get<{ c: number }>('SELECT COUNT(*) AS c FROM appointments'))?.c ?? 0
@@ -224,7 +283,7 @@ describe('Milestone 1 Baseline: Merged feat/agentic-ai Conversational Booking & 
     assert.equal(
       totalAfterDuplicate,
       totalAfterFirst,
-      'Expected total appointment rows to remain unchanged after 409 conflict rollback'
+      'Expected total appointment rows to remain unchanged after 409 duplicate conflict rejection'
     );
   });
 

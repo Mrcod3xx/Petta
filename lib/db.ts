@@ -499,9 +499,10 @@ async function seedIfEmpty(db: DbExecutor) {
   );
 }
 
-export function resolveSqliteTargetPath(envPath?: string): string {
-  const effective = arguments.length === 0 ? process.env.PETTA_SQLITE_PATH : envPath;
-  const trimmed = effective?.trim();
+export function resolveSqliteTargetPath(
+  env: Record<string, string | undefined> = process.env
+): string {
+  const trimmed = env.PETTA_SQLITE_PATH?.trim();
   if (trimmed === ':memory:') {
     return ':memory:';
   }
@@ -509,6 +510,14 @@ export function resolveSqliteTargetPath(envPath?: string): string {
     return trimmed;
   }
   return path.join(process.cwd(), 'data', 'petta.db');
+}
+
+export function assertTestEnvironment(
+  env: Record<string, string | undefined> = process.env
+): void {
+  if (env.NODE_ENV !== 'test') {
+    throw new Error('resetDbForTests() is restricted to NODE_ENV=test');
+  }
 }
 
 function getSqliteClient(): DbClient {
@@ -636,11 +645,8 @@ export async function getDb(): Promise<DbClient> {
   return client;
 }
 
-export async function resetDbForTests(nodeEnvOverride?: string): Promise<void> {
-  const activeEnv = arguments.length === 0 ? process.env.NODE_ENV : nodeEnvOverride;
-  if (activeEnv !== 'test') {
-    throw new Error('resetDbForTests() is restricted to NODE_ENV=test');
-  }
+export async function resetDbForTests(): Promise<void> {
+  assertTestEnvironment(process.env);
   if (globalForDb.__pettaSqlite) {
     try {
       globalForDb.__pettaSqlite.close();
