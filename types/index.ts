@@ -177,6 +177,7 @@ export type AllergyStatus =
   | 'vet_confirmed'
   | 'owner_reported_unverified'
   | 'no_known_allergies'
+  | 'owner_reported_none'
   | 'unrecorded'
   | 'conflicting';
 

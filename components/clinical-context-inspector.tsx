@@ -34,9 +34,14 @@ const ALLERGY_STATUS_META: Record<
     helper: 'Reported on pet profile; pending veterinary confirmation.',
   },
   no_known_allergies: {
-    label: 'Allergy: Explicit NKDA',
+    label: 'Allergy: Vet-Confirmed NKDA',
     className: 'bg-emerald-100 text-emerald-800 border-emerald-200',
-    helper: 'Explicit "No Known Allergies" declaration on record.',
+    helper: 'Explicit "No Known Allergies" documented in an authorized veterinary record.',
+  },
+  owner_reported_none: {
+    label: 'Allergy: Owner-Reported None (Unverified)',
+    className: 'bg-slate-100 text-slate-700 border-slate-300',
+    helper: 'Owner profile states "None", not yet confirmed by a veterinarian.',
   },
   unrecorded: {
     label: 'Allergy: Unrecorded ≠ Allergy-Free',
@@ -87,6 +92,11 @@ export function ClinicalContextInspector({
   const allergyMeta = ALLERGY_STATUS_META[snapshot.allergyStatus];
   const weight = snapshot.weightTrajectory.value;
   const conflictCount = snapshot.dataQuality.conflicts.length;
+  const weightConflict = snapshot.dataQuality.conflicts.find((c) => c.field === 'weight_kg');
+  const weightStale = snapshot.dataQuality.staleFields.find((s) => s.field === 'weight_kg');
+  const ownerWeightCandidate = weightConflict?.candidates.find(
+    (c) => c.authority === 'owner_reported'
+  );
   const activeOrFlaggedIds = snapshot.identifiers.filter(
     (i) => i.value.status === 'active' || i.value.status === 'conflict_flagged'
   );
@@ -107,10 +117,13 @@ export function ClinicalContextInspector({
             </span>
             {weight.latestKg !== null && (
               <span className="text-[11px] px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 border border-slate-200">
-                {weight.latestKg} kg
-                {weight.percentageChange !== null
-                  ? ` (${weight.percentageChange > 0 ? '+' : ''}${weight.percentageChange}%)`
-                  : ''}
+                {weightConflict && ownerWeightCandidate
+                  ? `Vet: ${weight.latestKg} kg${weightStale ? ' (stale)' : ''} vs Profile: ${ownerWeightCandidate.value} kg`
+                  : `${weight.latestKg} kg${weightStale ? ' (stale)' : ''}${
+                      weight.percentageChange !== null
+                        ? ` (${weight.percentageChange > 0 ? '+' : ''}${weight.percentageChange}%)`
+                        : ''
+                    }`}
               </span>
             )}
             {conflictCount > 0 && (
@@ -191,12 +204,19 @@ export function ClinicalContextInspector({
                   </p>
                   {weight.absoluteChangeKg !== null && weight.percentageChange !== null && (
                     <p className="text-[11px] text-slate-500">
-                      Derived delta: {weight.absoluteChangeKg > 0 ? '+' : ''}
+                      Derived vet delta: {weight.absoluteChangeKg > 0 ? '+' : ''}
                       {weight.absoluteChangeKg} kg ({weight.percentageChange > 0 ? '+' : ''}
                       {weight.percentageChange}%) across{' '}
                       {snapshot.weightTrajectory.provenance
                         .map(formatProvenanceBadge)
                         .join(', ')}
+                    </p>
+                  )}
+                  {weightConflict && ownerWeightCandidate && (
+                    <p className="text-[11px] text-amber-800 font-medium">
+                      Discrepancy: Latest vet measurement is {weight.latestKg} kg
+                      {weightStale ? ` (${weightStale.daysOld}d old, stale)` : ''} vs. undated owner
+                      profile entry of {ownerWeightCandidate.value} kg.
                     </p>
                   )}
                 </>

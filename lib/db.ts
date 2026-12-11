@@ -46,23 +46,43 @@ function appendReturningIfInsert(sql: string): string {
   return trimmed;
 }
 
-function extractInsertId(row: Record<string, unknown> | undefined): number {
+const TABLE_PRIMARY_KEY_MAP: Record<string, string> = {
+  clinics: 'clinic_id',
+  users: 'user_id',
+  clinic_schedules: 'schedule_id',
+  pets: 'pet_id',
+  appointments: 'appt_id',
+  medical_records: 'record_id',
+  vaccination_ledger: 'vaccination_id',
+  notifications: 'notification_id',
+  pet_identifiers: 'identifier_id',
+  ai_chat_logs: 'log_id',
+};
+
+export function extractInsertId(
+  row: Record<string, unknown> | undefined,
+  sql?: string
+): number {
   if (!row) return 0;
-  const idKeys = [
-    'clinic_id',
-    'user_id',
-    'schedule_id',
-    'pet_id',
-    'appt_id',
-    'record_id',
-    'vaccination_id',
-    'notification_id',
-    'identifier_id',
-    'log_id',
-  ];
-  for (const k of idKeys) {
-    if (row[k] !== undefined && row[k] !== null) {
-      return Number(row[k]);
+
+  if (sql) {
+    const tblMatch = sql.match(/insert\s+into\s+"?([a-zA-Z0-9_]+)"?/i);
+    if (tblMatch) {
+      const pkCol = TABLE_PRIMARY_KEY_MAP[tblMatch[1].toLowerCase()];
+      if (pkCol && row[pkCol] !== undefined && row[pkCol] !== null) {
+        const num = Number(row[pkCol]);
+        return Number.isFinite(num) ? num : 0;
+      }
+    }
+  }
+
+  // Fallback: first numeric *_id column in table definition order (primary key is always column 1)
+  for (const [key, val] of Object.entries(row)) {
+    if (key.endsWith('_id') && val !== null && val !== undefined) {
+      const num = Number(val);
+      if (Number.isFinite(num)) {
+        return num;
+      }
     }
   }
   return 0;
@@ -602,7 +622,10 @@ function getPgClient(): DbClient {
       const pgSql = convertPlaceholders(appendReturningIfInsert(sql));
       const res = await queryable.query(pgSql, params);
       return {
-        lastInsertRowid: extractInsertId(res.rows[0] as Record<string, unknown> | undefined),
+        lastInsertRowid: extractInsertId(
+          res.rows[0] as Record<string, unknown> | undefined,
+          pgSql
+        ),
         changes: res.rowCount ?? 0,
       };
     },
