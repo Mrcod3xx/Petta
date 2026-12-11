@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 
@@ -62,7 +63,10 @@ describe('Milestone 1.1 Baseline: Merged feat/agentic-ai Conversational Booking 
     await resetDbForTests();
   });
 
-  it('forces NODE_ENV=test via preload even when parent shell sets NODE_ENV=production', () => {
+  it('forces NODE_ENV=test and PETTA_SQLITE_PATH=:memory: via preload even when parent shell sets non-empty production values', () => {
+    const decoyDbPath = path.join(process.cwd(), 'data', 'should-not-exist.db');
+    assert.equal(fs.existsSync(decoyDbPath), false);
+
     const out = execFileSync(
       process.execPath,
       [
@@ -76,12 +80,13 @@ describe('Milestone 1.1 Baseline: Merged feat/agentic-ai Conversational Booking 
         env: {
           ...process.env,
           NODE_ENV: 'production',
-          PETTA_SQLITE_PATH: '',
+          PETTA_SQLITE_PATH: decoyDbPath,
         },
         encoding: 'utf8',
       }
     );
     assert.equal(out, 'test|:memory:');
+    assert.equal(fs.existsSync(decoyDbPath), false, 'Decoy SQLite file must never be created');
   });
 
   it('resolves default data/petta.db when PETTA_SQLITE_PATH is unset in real process.env and blocks zero-arg resetDbForTests() outside NODE_ENV=test', async () => {

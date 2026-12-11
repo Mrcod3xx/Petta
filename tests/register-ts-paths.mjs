@@ -3,11 +3,9 @@ import { registerHooks } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-// Enforce test environment and isolated in-memory SQLite BEFORE any ESM module imports load.
+// Enforce test environment and isolated in-memory SQLite unconditionally BEFORE any ESM module imports load.
 process.env.NODE_ENV = 'test';
-if (!process.env.PETTA_SQLITE_PATH) {
-  process.env.PETTA_SQLITE_PATH = ':memory:';
-}
+process.env.PETTA_SQLITE_PATH = ':memory:';
 delete process.env.DATABASE_URL;
 delete process.env.PETTA_AI_URL;
 
