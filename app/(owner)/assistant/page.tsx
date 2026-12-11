@@ -5,7 +5,8 @@ import Link from 'next/link';
 import { useMutation, useQuery } from '@tanstack/react-query';
 import { api } from '@/lib/api';
 import { formatAge, getSpeciesEmoji } from '@/lib/format';
-import type { Pet } from '@/types';
+import type { AssistantBookingDraft, Clinic, Pet } from '@/types';
+import { AssistantBookingCard } from '@/components/assistant-booking-card';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
@@ -25,11 +26,13 @@ interface ChatMessage {
   text: string;
   urgent?: boolean;
   source?: string;
+  bookingDraft?: AssistantBookingDraft | null;
 }
 
 const SAMPLE_PROMPTS = [
+  'Milo has been coughing for the last 2 days, especially at night, and he seems lethargic. Can we book a visit at Healthy Paws for tomorrow morning?',
+  'Just book an annual booster at Healthy Paws for tomorrow morning.',
   'Pwede ba magbigay ng kanin at manok sa aso kong may konting diarrhea?',
-  'Gaano kadalas dapat paliguan yung Shih Tzu? Parang nangangati skin niya.',
   'Nangingisay yung aso ko tapos nakakain ng dark chocolate!',
 ];
 
@@ -37,6 +40,11 @@ export default function CareAssistantPage() {
   const { data: pets = [] } = useQuery<Pet[]>({
     queryKey: ['my-pets'],
     queryFn: async () => (await api.get<Pet[]>('/pets')).data,
+  });
+
+  const { data: clinics = [] } = useQuery<Clinic[]>({
+    queryKey: ['clinics'],
+    queryFn: async () => (await api.get<Clinic[]>('/clinics')).data,
   });
 
   const [selectedPetId, setSelectedPetId] = useState<string>('');
@@ -67,6 +75,7 @@ export default function CareAssistantPage() {
         reply: string;
         urgent: boolean;
         source: string;
+        booking_draft?: AssistantBookingDraft | null;
       }>('/assistant', {
         pet_id: activePet?.pet_id,
         message: query,
@@ -84,6 +93,7 @@ export default function CareAssistantPage() {
           text: data.reply,
           urgent: data.urgent,
           source: data.source,
+          bookingDraft: data.booking_draft ?? null,
         },
       ]);
     },
@@ -181,7 +191,7 @@ export default function CareAssistantPage() {
         </CardHeader>
 
         <CardContent className="p-4 space-y-4">
-          <div className="space-y-3 min-h-[30vh] max-h-[50dvh] overflow-y-auto pr-1">
+          <div className="space-y-3 min-h-[34vh] max-h-[58dvh] overflow-y-auto pr-1">
             {messages.map((m) => (
               <div
                 key={m.id}
@@ -192,8 +202,8 @@ export default function CareAssistantPage() {
                     m.sender === 'user'
                       ? 'max-w-[min(85%,28rem)] rounded-xl px-3.5 py-2.5 text-xs bg-emerald-600 text-white whitespace-pre-wrap'
                       : m.urgent
-                      ? 'max-w-[min(92%,32rem)] rounded-xl px-3.5 py-3 text-xs bg-red-50 border border-red-200 text-red-900 space-y-2 whitespace-pre-wrap'
-                      : 'max-w-[min(92%,32rem)] rounded-xl px-3.5 py-2.5 text-xs bg-slate-100 text-slate-800 whitespace-pre-wrap'
+                      ? 'max-w-[min(95%,36rem)] rounded-xl px-3.5 py-3 text-xs bg-red-50 border border-red-200 text-red-900 space-y-2 whitespace-pre-wrap'
+                      : 'max-w-[min(95%,36rem)] rounded-xl px-3.5 py-2.5 text-xs bg-slate-100 text-slate-800 whitespace-pre-wrap'
                   }
                 >
                   {m.urgent && (
@@ -202,7 +212,15 @@ export default function CareAssistantPage() {
                     </div>
                   )}
                   <p className="leading-relaxed">{m.text}</p>
-                  {m.urgent && (
+                  {m.bookingDraft && (
+                    <AssistantBookingCard
+                      draft={m.bookingDraft}
+                      pets={pets}
+                      clinics={clinics}
+                      urgent={m.urgent}
+                    />
+                  )}
+                  {m.urgent && !m.bookingDraft && (
                     <Link href="/appointments/book" className="inline-block pt-1">
                       <Button size="sm" variant="destructive">
                         Book Urgent Clinic Visit →
