@@ -1,0 +1,221 @@
+import assert from 'node:assert/strict';
+import { after, before, describe, it } from 'node:test';
+
+process.env.PETTA_SQLITE_PATH = ':memory:';
+delete process.env.DATABASE_URL;
+delete process.env.PETTA_AI_URL;
+
+import { POST as assistantPost } from '@/app/api/assistant/route';
+import { createSession } from '@/lib/auth';
+import { getDb, resetDbForTests } from '@/lib/db';
+import {
+  AppointmentConflictError,
+  createTransactionalAppointment,
+} from '@/lib/services/appointments';
+import {
+  buildAssistantBookingDraft,
+  hasBookingIntent,
+  synthesizeClinicalComplaint,
+} from '@/lib/services/assistant-booking';
+import type { Pet, User } from '@/types';
+
+describe('Milestone 1 Baseline: Merged feat/agentic-ai Conversational Booking & Guardrails', () => {
+  let ownerUser: User;
+  let ownerToken: string;
+  let ownerPets: Pet[];
+
+  before(async () => {
+    await resetDbForTests();
+    const db = await getDb();
+
+    const foundOwner = await db.get<User>(
+      `SELECT user_id, full_name, email, phone_number, role, clinic_id, license_number, specialization, created_at
+       FROM users WHERE role = 'owner' ORDER BY user_id ASC LIMIT 1`
+    );
+    assert.ok(foundOwner, 'Expected seeded pet owner user in baseline database');
+    ownerUser = foundOwner;
+
+    ownerPets = await db.all<Pet>(
+      `SELECT * FROM pets WHERE owner_id = ? ORDER BY pet_id ASC`,
+      [ownerUser.user_id]
+    );
+    assert.ok(ownerPets.length > 0, 'Expected seeded pets for baseline owner');
+
+    ownerToken = await createSession(ownerUser.user_id);
+  });
+
+  after(async () => {
+    await resetDbForTests();
+  });
+
+  it('seeds baseline relational tables cleanly in isolated SQLite memory DB', async () => {
+    const db = await getDb();
+    const clinicCount = await db.get<{ c: number }>(
+      `SELECT COUNT(*) AS c FROM clinics WHERE verified = 1`
+    );
+    const recordCount = await db.get<{ c: number }>(`SELECT COUNT(*) AS c FROM medical_records`);
+    const vaxCount = await db.get<{ c: number }>(`SELECT COUNT(*) AS c FROM vaccination_ledger`);
+
+    assert.ok((clinicCount?.c ?? 0) >= 1, 'Expected at least 1 verified clinic');
+    assert.ok((recordCount?.c ?? 0) >= 1, 'Expected seeded medical_records');
+    assert.ok((vaxCount?.c ?? 0) >= 1, 'Expected seeded vaccination_ledger');
+  });
+
+  it('detects English and Taglish booking intents while ignoring general care questions', () => {
+    assert.equal(
+      hasBookingIntent('Can we book a checkup for Milo tomorrow morning?'),
+      true
+    );
+    assert.equal(
+      hasBookingIntent('Pa-book naman si Milo sa Healthy Paws bukas ng umaga'),
+      true
+    );
+    assert.equal(
+      hasBookingIntent('Kailangan ko magpa-checkup sa vet ngayong linggo'),
+      true
+    );
+    assert.equal(
+      hasBookingIntent('Gaano kadalas dapat paliguan ang Shih Tzu?'),
+      false
+    );
+  });
+
+  it('synthesizes structured clinical chief complaints from English and Taglish symptom descriptions', () => {
+    const resp = synthesizeClinicalComplaint({
+      userMessages: ['Milo has been coughing at night and lethargic for the last 2 days'],
+      serviceType: 'General Clinical Checkup',
+      urgent: false,
+    });
+    assert.equal(resp.symptomsDetected, true);
+    assert.match(resp.chiefComplaint, /coughing/i);
+    assert.match(resp.chiefComplaint, /lethargy/i);
+    assert.match(resp.chiefComplaint, /48 hours/i);
+    assert.match(resp.chiefComplaint, /auscultation/i);
+
+    const giTaglish = synthesizeClinicalComplaint({
+      userMessages: ['Nagsusuka at walang gana kumain kahapon pa'],
+      serviceType: 'General Clinical Checkup',
+      urgent: false,
+    });
+    assert.equal(giTaglish.symptomsDetected, true);
+    assert.match(giTaglish.chiefComplaint, /vomiting/i);
+    assert.match(giTaglish.chiefComplaint, /decreased appetite/i);
+    assert.match(giTaglish.chiefComplaint, /since yesterday/i);
+
+    const routine = synthesizeClinicalComplaint({
+      userMessages: ['Please schedule annual rabies booster'],
+      serviceType: 'Routine Vaccination Booster',
+      urgent: false,
+    });
+    assert.equal(routine.symptomsDetected, false);
+    assert.match(routine.chiefComplaint, /Routine annual booster renewal/i);
+  });
+
+  it('builds a valid conversational booking draft and commits it transactionally', async () => {
+    const targetPet = ownerPets[0];
+    const draft = await buildAssistantBookingDraft({
+      user: ownerUser,
+      message: `Milo (${targetPet.name}) has been coughing for 2 days, can we book a checkup at Healthy Paws tomorrow afternoon?`,
+      history: [],
+      selectedPetId: targetPet.pet_id,
+      urgent: false,
+    });
+
+    assert.ok(draft, 'Expected buildAssistantBookingDraft to return a booking draft');
+    assert.equal(draft.pet_id, targetPet.pet_id);
+    assert.match(draft.clinic_name, /Healthy Paws/i);
+    assert.equal(draft.symptoms_detected, true);
+    assert.ok(draft.available_slots.length > 0, 'Expected available clinic slots');
+
+    const created = await createTransactionalAppointment(
+      {
+        pet_id: draft.pet_id,
+        clinic_id: draft.clinic_id,
+        service_type: draft.service_type,
+        schedule_date: draft.schedule_date,
+        time_slot: draft.time_slot,
+        chief_complaint: draft.chief_complaint,
+      },
+      ownerUser
+    );
+    assert.ok(created.appt_id > 0);
+    assert.equal(created.chief_complaint, draft.chief_complaint);
+
+    // Duplicate booking for same pet + date + slot must be rejected with 409
+    await assert.rejects(
+      () =>
+        createTransactionalAppointment(
+          {
+            pet_id: draft.pet_id,
+            clinic_id: draft.clinic_id,
+            service_type: draft.service_type,
+            schedule_date: draft.schedule_date,
+            time_slot: draft.time_slot,
+            chief_complaint: draft.chief_complaint,
+          },
+          ownerUser
+        ),
+      (err: unknown) => err instanceof AppointmentConflictError && err.status === 409
+    );
+  });
+
+  it('enforces auth, deterministic emergency guardrail, and offline booking fallback on POST /api/assistant', async () => {
+    const unauthRes = await assistantPost(
+      new Request('http://localhost:3000/api/assistant', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer invalid-session-token',
+        },
+        body: JSON.stringify({ message: 'Hello' }),
+      })
+    );
+    assert.equal(unauthRes.status, 401);
+
+    const emergencyRes = await assistantPost(
+      new Request('http://localhost:3000/api/assistant', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${ownerToken}`,
+        },
+        body: JSON.stringify({
+          message: 'Tulong! Nangingisay si Milo ngayon at walang malay!',
+          pet_id: ownerPets[0].pet_id,
+        }),
+      })
+    );
+    assert.equal(emergencyRes.status, 200);
+    const emergencyBody = (await emergencyRes.json()) as {
+      urgent: boolean;
+      source: string;
+      reply: string;
+    };
+    assert.equal(emergencyBody.urgent, true);
+    assert.equal(emergencyBody.source, 'petta_safety_guardrail');
+
+    const offlineBookingRes = await assistantPost(
+      new Request('http://localhost:3000/api/assistant', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${ownerToken}`,
+        },
+        body: JSON.stringify({
+          message: 'Pa-book po ng checkup for Milo sa Healthy Paws sa Friday morning, makati balat niya',
+          pet_id: ownerPets[0].pet_id,
+        }),
+      })
+    );
+    assert.equal(offlineBookingRes.status, 200);
+    const offlineBookingBody = (await offlineBookingRes.json()) as {
+      urgent: boolean;
+      source: string;
+      booking_draft: { pet_id: number; symptoms_detected: boolean } | null;
+    };
+    assert.equal(offlineBookingBody.urgent, false);
+    assert.equal(offlineBookingBody.source, 'petta_booking_engine');
+    assert.ok(offlineBookingBody.booking_draft);
+    assert.equal(offlineBookingBody.booking_draft.symptoms_detected, true);
+  });
+});

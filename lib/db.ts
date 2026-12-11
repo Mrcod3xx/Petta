@@ -501,11 +501,21 @@ async function seedIfEmpty(db: DbExecutor) {
 
 function getSqliteClient(): DbClient {
   if (!globalForDb.__pettaSqlite) {
-    const dataDir = path.join(process.cwd(), 'data');
-    if (!fs.existsSync(dataDir)) {
-      fs.mkdirSync(dataDir, { recursive: true });
+    const customSqlitePath = process.env.PETTA_SQLITE_PATH?.trim();
+    let dbTarget: string;
+    if (customSqlitePath === ':memory:') {
+      dbTarget = ':memory:';
+    } else if (customSqlitePath) {
+      fs.mkdirSync(path.dirname(customSqlitePath), { recursive: true });
+      dbTarget = customSqlitePath;
+    } else {
+      const dataDir = path.join(process.cwd(), 'data');
+      if (!fs.existsSync(dataDir)) {
+        fs.mkdirSync(dataDir, { recursive: true });
+      }
+      dbTarget = path.join(dataDir, 'petta.db');
     }
-    const sqlite = new DatabaseSync(path.join(dataDir, 'petta.db'));
+    const sqlite = new DatabaseSync(dbTarget);
     sqlite.exec(fs.readFileSync(path.join(process.cwd(), 'db', 'schema.sql'), 'utf8'));
     globalForDb.__pettaSqlite = sqlite;
   }
@@ -622,4 +632,20 @@ export async function getDb(): Promise<DbClient> {
 
   await globalForDb.__pettaInitPromise;
   return client;
+}
+
+export async function resetDbForTests(): Promise<void> {
+  if (globalForDb.__pettaSqlite) {
+    try {
+      globalForDb.__pettaSqlite.close();
+    } catch {
+      // Ignore already-closed handle
+    }
+    globalForDb.__pettaSqlite = undefined;
+  }
+  if (globalForDb.__pettaPgPool) {
+    await globalForDb.__pettaPgPool.end().catch(() => {});
+    globalForDb.__pettaPgPool = undefined;
+  }
+  globalForDb.__pettaInitPromise = undefined;
 }
