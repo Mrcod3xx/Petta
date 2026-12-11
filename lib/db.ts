@@ -499,21 +499,23 @@ async function seedIfEmpty(db: DbExecutor) {
   );
 }
 
+export function resolveSqliteTargetPath(envPath?: string): string {
+  const effective = arguments.length === 0 ? process.env.PETTA_SQLITE_PATH : envPath;
+  const trimmed = effective?.trim();
+  if (trimmed === ':memory:') {
+    return ':memory:';
+  }
+  if (trimmed) {
+    return trimmed;
+  }
+  return path.join(process.cwd(), 'data', 'petta.db');
+}
+
 function getSqliteClient(): DbClient {
   if (!globalForDb.__pettaSqlite) {
-    const customSqlitePath = process.env.PETTA_SQLITE_PATH?.trim();
-    let dbTarget: string;
-    if (customSqlitePath === ':memory:') {
-      dbTarget = ':memory:';
-    } else if (customSqlitePath) {
-      fs.mkdirSync(path.dirname(customSqlitePath), { recursive: true });
-      dbTarget = customSqlitePath;
-    } else {
-      const dataDir = path.join(process.cwd(), 'data');
-      if (!fs.existsSync(dataDir)) {
-        fs.mkdirSync(dataDir, { recursive: true });
-      }
-      dbTarget = path.join(dataDir, 'petta.db');
+    const dbTarget = resolveSqliteTargetPath();
+    if (dbTarget !== ':memory:') {
+      fs.mkdirSync(path.dirname(dbTarget), { recursive: true });
     }
     const sqlite = new DatabaseSync(dbTarget);
     sqlite.exec(fs.readFileSync(path.join(process.cwd(), 'db', 'schema.sql'), 'utf8'));
@@ -634,7 +636,11 @@ export async function getDb(): Promise<DbClient> {
   return client;
 }
 
-export async function resetDbForTests(): Promise<void> {
+export async function resetDbForTests(nodeEnvOverride?: string): Promise<void> {
+  const activeEnv = arguments.length === 0 ? process.env.NODE_ENV : nodeEnvOverride;
+  if (activeEnv !== 'test') {
+    throw new Error('resetDbForTests() is restricted to NODE_ENV=test');
+  }
   if (globalForDb.__pettaSqlite) {
     try {
       globalForDb.__pettaSqlite.close();

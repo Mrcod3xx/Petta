@@ -2,12 +2,15 @@
   "name": "petta-frontend",
   "version": "0.1.0",
   "private": true,
+  "engines": {
+    "node": ">=22.15.0"
+  },
   "scripts": {
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
-    "test": "node --import ./tests/register-ts-paths.mjs --test tests/m1-baseline-booking.test.ts",
+    "test": "node --test-concurrency=1 --import ./tests/register-ts-paths.mjs --test tests/m1-baseline-booking.test.ts",
     "db:init": "node scripts/init-postgres.mjs"
   },
   "dependencies": {

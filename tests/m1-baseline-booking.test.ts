@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 
 process.env.PETTA_SQLITE_PATH = ':memory:';
@@ -7,7 +8,7 @@ delete process.env.PETTA_AI_URL;
 
 import { POST as assistantPost } from '@/app/api/assistant/route';
 import { createSession } from '@/lib/auth';
-import { getDb, resetDbForTests } from '@/lib/db';
+import { getDb, resetDbForTests, resolveSqliteTargetPath } from '@/lib/db';
 import {
   AppointmentConflictError,
   createTransactionalAppointment,
@@ -17,9 +18,9 @@ import {
   hasBookingIntent,
   synthesizeClinicalComplaint,
 } from '@/lib/services/assistant-booking';
-import type { Pet, User } from '@/types';
+import type { Appointment, Pet, User } from '@/types';
 
-describe('Milestone 1 Baseline: Merged feat/agentic-ai Conversational Booking & Guardrails', () => {
+describe('Milestone 1 Baseline: Merged feat/agentic-ai Conversational Booking & Characterization Harness', () => {
   let ownerUser: User;
   let ownerToken: string;
   let ownerPets: Pet[];
@@ -46,6 +47,28 @@ describe('Milestone 1 Baseline: Merged feat/agentic-ai Conversational Booking & 
 
   after(async () => {
     await resetDbForTests();
+  });
+
+  it('preserves default data/petta.db path when unset and blocks resetDbForTests() outside NODE_ENV=test', async () => {
+    const expectedDefault = path.join(process.cwd(), 'data', 'petta.db');
+    assert.equal(resolveSqliteTargetPath(undefined), expectedDefault);
+    assert.equal(resolveSqliteTargetPath(''), expectedDefault);
+    assert.equal(resolveSqliteTargetPath('   '), expectedDefault);
+    assert.equal(resolveSqliteTargetPath(':memory:'), ':memory:');
+
+    await assert.rejects(
+      () => resetDbForTests('production'),
+      /restricted to NODE_ENV=test/i
+    );
+    await assert.rejects(
+      () => resetDbForTests('development'),
+      /restricted to NODE_ENV=test/i
+    );
+
+    // Confirm persistent :memory: connection survived blocked reset attempts
+    const db = await getDb();
+    const row = await db.get<{ c: number }>('SELECT COUNT(*) AS c FROM users');
+    assert.ok((row?.c ?? 0) > 0, 'Expected in-memory SQLite singleton to remain intact');
   });
 
   it('seeds baseline relational tables cleanly in isolated SQLite memory DB', async () => {
@@ -111,7 +134,8 @@ describe('Milestone 1 Baseline: Merged feat/agentic-ai Conversational Booking & 
     assert.match(routine.chiefComplaint, /Routine annual booster renewal/i);
   });
 
-  it('builds a valid conversational booking draft and commits it transactionally', async () => {
+  it('verifies DB row state before commit, after commit, and after 409 duplicate rollback', async () => {
+    const db = await getDb();
     const targetPet = ownerPets[0];
     const draft = await buildAssistantBookingDraft({
       user: ownerUser,
@@ -127,6 +151,20 @@ describe('Milestone 1 Baseline: Merged feat/agentic-ai Conversational Booking & 
     assert.equal(draft.symptoms_detected, true);
     assert.ok(draft.available_slots.length > 0, 'Expected available clinic slots');
 
+    const countMatchingRows = async () => {
+      const row = await db.get<{ c: number }>(
+        `SELECT COUNT(*) AS c FROM appointments
+         WHERE pet_id = ? AND clinic_id = ? AND schedule_date = ? AND time_slot = ? AND status != 'Cancelled'`,
+        [draft.pet_id, draft.clinic_id, draft.schedule_date, draft.time_slot]
+      );
+      return Number(row?.c ?? 0);
+    };
+
+    const totalBefore = Number(
+      (await db.get<{ c: number }>('SELECT COUNT(*) AS c FROM appointments'))?.c ?? 0
+    );
+    assert.equal(await countMatchingRows(), 0, 'Expected 0 matching rows prior to commit');
+
     const created = await createTransactionalAppointment(
       {
         pet_id: draft.pet_id,
@@ -139,9 +177,26 @@ describe('Milestone 1 Baseline: Merged feat/agentic-ai Conversational Booking & 
       ownerUser
     );
     assert.ok(created.appt_id > 0);
-    assert.equal(created.chief_complaint, draft.chief_complaint);
+    assert.equal(await countMatchingRows(), 1, 'Expected exactly 1 persisted row after commit');
 
-    // Duplicate booking for same pet + date + slot must be rejected with 409
+    const persistedRow = await db.get<Appointment>(
+      `SELECT * FROM appointments WHERE appt_id = ?`,
+      [created.appt_id]
+    );
+    assert.ok(persistedRow, 'Expected committed appointment row to exist in SQLite');
+    assert.equal(persistedRow.pet_id, draft.pet_id);
+    assert.equal(persistedRow.clinic_id, draft.clinic_id);
+    assert.equal(persistedRow.schedule_date, draft.schedule_date);
+    assert.equal(persistedRow.time_slot, draft.time_slot);
+    assert.equal(persistedRow.chief_complaint, draft.chief_complaint);
+    assert.equal(persistedRow.status, 'Pending');
+
+    const totalAfterFirst = Number(
+      (await db.get<{ c: number }>('SELECT COUNT(*) AS c FROM appointments'))?.c ?? 0
+    );
+    assert.equal(totalAfterFirst, totalBefore + 1);
+
+    // Duplicate booking for same pet + date + slot must reject with 409 AND leave row count unchanged
     await assert.rejects(
       () =>
         createTransactionalAppointment(
@@ -151,15 +206,32 @@ describe('Milestone 1 Baseline: Merged feat/agentic-ai Conversational Booking & 
             service_type: draft.service_type,
             schedule_date: draft.schedule_date,
             time_slot: draft.time_slot,
-            chief_complaint: draft.chief_complaint,
+            chief_complaint: 'Should never be inserted on 409 conflict',
           },
           ownerUser
         ),
       (err: unknown) => err instanceof AppointmentConflictError && err.status === 409
     );
+
+    assert.equal(
+      await countMatchingRows(),
+      1,
+      'Expected matching appointment count to remain 1 after 409 duplicate rollback'
+    );
+    const totalAfterDuplicate = Number(
+      (await db.get<{ c: number }>('SELECT COUNT(*) AS c FROM appointments'))?.c ?? 0
+    );
+    assert.equal(
+      totalAfterDuplicate,
+      totalAfterFirst,
+      'Expected total appointment rows to remain unchanged after 409 conflict rollback'
+    );
   });
 
-  it('enforces auth, deterministic emergency guardrail, and offline booking fallback on POST /api/assistant', async () => {
+  // NOTE (Config A Characterization Test): Locks in baseline M1 regex guardrail behavior
+  // (`source: 'petta_safety_guardrail'`) before Milestone 3 replaces flat regex matching
+  // with the stateless Clinical Safety & Constraint Governor.
+  it('[Characterization: Config A] enforces auth, baseline emergency guardrail, and offline booking fallback on POST /api/assistant', async () => {
     const unauthRes = await assistantPost(
       new Request('http://localhost:3000/api/assistant', {
         method: 'POST',
