@@ -64,6 +64,9 @@ export interface HealthRecord {
   batch_lot_number?: string | null;
   dosage_info?: string | null;
   next_due_date?: string | null;
+  // Joined from linked appointment when available
+  appt_chief_complaint?: string | null;
+  appt_service_type?: string | null;
   created_at?: string;
 }
 
@@ -144,4 +147,22 @@ export interface ReminderNotification {
   due_date?: string | null;
   is_read: boolean;
   created_at: string;
+}
+
+export interface AssistantBookingDraft {
+  pet_id: number;
+  pet_name: string;
+  pet_species: string;
+  pet_breed: string;
+  clinic_id: number;
+  clinic_name: string;
+  clinic_location: string;
+  service_type: string;
+  schedule_date: string;
+  time_slot: string;
+  time_slot_label: string;
+  chief_complaint: string;
+  symptoms_detected: boolean;
+  date_adjusted_note?: string | null;
+  available_slots: ClinicSlotAvailability[];
 }
