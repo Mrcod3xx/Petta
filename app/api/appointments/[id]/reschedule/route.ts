@@ -33,7 +33,13 @@ export async function PATCH(
     return NextResponse.json(updated);
   } catch (error) {
     if (error instanceof AppointmentConflictError) {
-      return NextResponse.json({ message: error.message }, { status: error.status });
+      return NextResponse.json(
+        {
+          message: error.message,
+          ...(error.code ? { code: error.code } : {}),
+        },
+        { status: error.status }
+      );
     }
     console.error('Reschedule error:', error);
     return NextResponse.json({ message: 'Failed to reschedule appointment' }, { status: 500 });

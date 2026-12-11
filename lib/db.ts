@@ -24,6 +24,7 @@ export interface DbExecutor {
 }
 
 export interface DbClient extends DbExecutor {
+  engine?: 'sqlite' | 'postgres';
   transaction<T>(fn: (tx: DbExecutor) => Promise<T>): Promise<T>;
 }
 
@@ -31,6 +32,7 @@ const globalForDb = globalThis as unknown as {
   __pettaSqlite?: DatabaseSync;
   __pettaPgPool?: Pool;
   __pettaInitPromise?: Promise<void>;
+  __pettaSqliteTxChain?: Promise<void>;
 };
 
 function convertPlaceholders(sql: string): string {
@@ -576,16 +578,33 @@ function getSqliteClient(): DbClient {
   };
 
   return {
+    engine: 'sqlite',
     ...executor,
     async transaction<T>(fn: (tx: DbExecutor) => Promise<T>): Promise<T> {
-      sqlite.exec('BEGIN IMMEDIATE');
+      const prior = globalForDb.__pettaSqliteTxChain ?? Promise.resolve();
+      let release!: () => void;
+      const current = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      globalForDb.__pettaSqliteTxChain = prior.then(() => current, () => current);
+      await prior;
+
       try {
-        const result = await fn(executor);
-        sqlite.exec('COMMIT');
-        return result;
-      } catch (err) {
-        sqlite.exec('ROLLBACK');
-        throw err;
+        sqlite.exec('BEGIN IMMEDIATE');
+        try {
+          const result = await fn(executor);
+          sqlite.exec('COMMIT');
+          return result;
+        } catch (err) {
+          try {
+            sqlite.exec('ROLLBACK');
+          } catch {
+            // Ignore rollback error if connection closed
+          }
+          throw err;
+        }
+      } finally {
+        release();
       }
     },
   };
@@ -634,6 +653,7 @@ function getPgClient(): DbClient {
   const rootExecutor = makeExecutor(pool);
 
   return {
+    engine: 'postgres',
     ...rootExecutor,
     async transaction<T>(fn: (tx: DbExecutor) => Promise<T>): Promise<T> {
       const client = await pool.connect();
@@ -700,4 +720,5 @@ export async function resetDbForTests(): Promise<void> {
     globalForDb.__pettaPgPool = undefined;
   }
   globalForDb.__pettaInitPromise = undefined;
+  globalForDb.__pettaSqliteTxChain = undefined;
 }

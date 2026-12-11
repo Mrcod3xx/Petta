@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import Link from 'next/link';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { api, getApiErrorMessage } from '@/lib/api';
@@ -62,6 +62,19 @@ export function AssistantBookingCard({
   const [chiefComplaint, setChiefComplaint] = useState<string>(draft.chief_complaint);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [confirmedAppt, setConfirmedAppt] = useState<Appointment | null>(null);
+  const idempotencyRef = useRef<{ signature: string; key: string } | null>(null);
+
+  const getStableIdempotencyKey = (signature: string) => {
+    if (idempotencyRef.current && idempotencyRef.current.signature === signature) {
+      return idempotencyRef.current.key;
+    }
+    const nextKey =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `petta-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+    idempotencyRef.current = { signature, key: nextKey };
+    return nextKey;
+  };
 
   const isOriginalClinicAndDate =
     Number(clinicId) === draft.clinic_id && scheduleDate === draft.schedule_date;
@@ -117,14 +130,23 @@ export function AssistantBookingCard({
 
   const confirmMutation = useMutation({
     mutationFn: async () => {
-      const res = await api.post<Appointment>('/appointments', {
-        pet_id: Number(petId),
-        clinic_id: Number(clinicId),
-        service_type: serviceType,
-        schedule_date: scheduleDate,
-        time_slot: timeSlot,
-        chief_complaint: chiefComplaint.trim() || undefined,
-      });
+      const signature = `${petId}|${clinicId}|${serviceType.trim()}|${scheduleDate}|${timeSlot}`;
+      const idempotencyKey = getStableIdempotencyKey(signature);
+      const res = await api.post<Appointment>(
+        '/appointments',
+        {
+          pet_id: Number(petId),
+          clinic_id: Number(clinicId),
+          service_type: serviceType,
+          schedule_date: scheduleDate,
+          time_slot: timeSlot,
+          chief_complaint: chiefComplaint.trim() || undefined,
+          idempotency_key: idempotencyKey,
+        },
+        {
+          headers: { 'Idempotency-Key': idempotencyKey },
+        }
+      );
       return res.data;
     },
     onSuccess: (created) => {

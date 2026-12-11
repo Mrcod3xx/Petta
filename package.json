@@ -10,7 +10,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
-    "test": "node --test-concurrency=1 --import ./tests/register-ts-paths.mjs --test tests/m1-baseline-booking.test.ts tests/m2a-migrations-parity.test.ts tests/m2b-identifiers-and-ehr.test.ts tests/m3-clinical-safety-governor.test.ts tests/m4-orchestrator-sessions-and-ranking.test.ts",
+    "test": "node --test-concurrency=1 --import ./tests/register-ts-paths.mjs --test tests/m1-baseline-booking.test.ts tests/m2a-migrations-parity.test.ts tests/m2b-identifiers-and-ehr.test.ts tests/m3-clinical-safety-governor.test.ts tests/m4-orchestrator-sessions-and-ranking.test.ts tests/m5-booking-locks-and-idempotency.test.ts",
     "db:migrate": "node --import ./scripts/register-ts-paths.mjs scripts/run-migrations.ts",
     "db:migrate:dry-run": "node --import ./scripts/register-ts-paths.mjs scripts/run-migrations.ts --dry-run",
     "db:init": "node scripts/init-postgres.mjs"
