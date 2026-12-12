@@ -16,35 +16,31 @@ import {
   ClipboardList,
 } from 'lucide-react';
 
-const SEEDED_ACCOUNTS = [
+const PORTAL_ROLES = [
   {
     role: 'Pet Owner',
-    name: 'Maria Santos',
-    email: 'maria.santos@petta.local',
-    desc: 'Owns Milo & Luna. View digital vaccine ledgers, book real-time clinic slots, and track reminders.',
+    title: 'Owner Care Portal',
+    desc: 'View digital vaccine ledgers, book real-time clinic slots, track reminders, and consult the Care Assistant.',
     icon: Users,
     accent: 'bg-emerald-50 text-emerald-700 border-emerald-200',
   },
   {
     role: 'Attending Veterinarian',
-    name: 'Dr. Renz Cruz, DVM',
-    email: 'dr.renz@healthypaws.vet',
+    title: 'Clinical EMR Workspace',
     desc: 'Consult checked-in patients, review allergy alerts, and commit immutable vaccine batch records.',
     icon: Stethoscope,
     accent: 'bg-blue-50 text-blue-700 border-blue-200',
   },
   {
     role: 'Clinic Staff',
-    name: 'Marco Villanueva',
-    email: 'marco.staff@healthypaws.vet',
+    title: 'Queue & Schedule Desk',
     desc: 'Triage pending requests, manage check-ins & walk-ins, and configure clinic slot capacities.',
     icon: ClipboardList,
     accent: 'bg-amber-50 text-amber-700 border-amber-200',
   },
   {
     role: 'System Admin',
-    name: 'Petta Platform Admin',
-    email: 'admin@petta.local',
+    title: 'Platform Governance',
     desc: 'Verify partner veterinary clinics and onboard new facilities into the booking network.',
     icon: Building2,
     accent: 'bg-slate-100 text-slate-700 border-slate-200',
@@ -147,33 +143,31 @@ export default function LandingPage() {
               <Bot className="h-5 w-5 text-amber-600 shrink-0 mt-0.5" />
               <div>
                 <p className="text-xs font-bold text-slate-900">
-                  AI Care Assistant (Phase 2 Ready)
+                  Clinical Safety Governor &amp; AI Assistant
                 </p>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  UI shell &amp; emergency triage layout included; model training &amp; RAG planned next.
+                  Temporal EHR provenance, EN/Taglish clause triage &amp; provisional cited rules with offline parity.
                 </p>
               </div>
             </div>
           </div>
         </section>
 
-        {/* Seeded Accounts Directory (requires real login) */}
+        {/* Role-Based Portals Directory (requires real login) */}
         <section className="space-y-4">
           <div>
-            <h2 className="text-xl font-bold text-slate-900">Seeded Role Accounts</h2>
+            <h2 className="text-xl font-bold text-slate-900">Role-Based Portals</h2>
             <p className="text-xs text-slate-500">
               Authentication is required before viewing pet records or clinic queues. Sign in with
-              any seeded account below (password:{' '}
-              <code className="font-mono bg-slate-200/70 px-1.5 py-0.5 rounded">password123</code>)
-              or register a new account.
+              your assigned account or register a new account.
             </p>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-            {SEEDED_ACCOUNTS.map((item) => {
+            {PORTAL_ROLES.map((item) => {
               const Icon = item.icon;
               return (
-                <Card key={item.email} className="flex flex-col justify-between">
+                <Card key={item.role} className="flex flex-col justify-between">
                   <CardHeader className="pb-3 space-y-2">
                     <div className="flex items-center justify-between">
                       <span
@@ -183,16 +177,13 @@ export default function LandingPage() {
                       </span>
                       <Icon className="h-4 w-4 text-slate-500" />
                     </div>
-                    <CardTitle className="text-base">{item.name}</CardTitle>
+                    <CardTitle className="text-base">{item.title}</CardTitle>
                   </CardHeader>
                   <CardContent className="space-y-4 flex-1 flex flex-col justify-between">
-                    <div className="space-y-2">
-                      <p className="text-xs text-slate-600 leading-relaxed">{item.desc}</p>
-                      <p className="text-[11px] font-mono text-slate-400 truncate">{item.email}</p>
-                    </div>
-                    <Link href={`/login?email=${encodeURIComponent(item.email)}`} className="block">
+                    <p className="text-xs text-slate-600 leading-relaxed">{item.desc}</p>
+                    <Link href="/login" className="block">
                       <Button size="sm" variant="outline" className="w-full">
-                        Sign In as {item.role}
+                        Sign In
                       </Button>
                     </Link>
                   </CardContent>

@@ -13,13 +13,6 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { AlertCircle, ArrowLeft } from 'lucide-react';
 
-const SEEDED_ACCOUNTS = [
-  { label: 'Pet Owner (Maria)', email: 'maria.santos@petta.local' },
-  { label: 'Vet (Dr. Renz)', email: 'dr.renz@healthypaws.vet' },
-  { label: 'Staff (Marco)', email: 'marco.staff@healthypaws.vet' },
-  { label: 'System Admin', email: 'admin@petta.local' },
-];
-
 function LoginContent() {
   const router = useRouter();
   const searchParams = useSearchParams();
@@ -52,12 +45,6 @@ function LoginContent() {
     e.preventDefault();
     setErrorMessage(null);
     loginMutation.mutate();
-  };
-
-  const fillCredentials = (targetEmail: string) => {
-    setEmail(targetEmail);
-    setPassword('password123');
-    setErrorMessage(null);
   };
 
   return (
@@ -117,25 +104,6 @@ function LoginContent() {
                 {loginMutation.isPending ? 'Signing In...' : 'Sign In'}
               </Button>
             </form>
-
-            <div className="pt-3 border-t border-slate-100 space-y-2">
-              <p className="text-[11px] font-semibold text-slate-500 text-center">
-                Fill Demo Account (password: <code className="font-mono">password123</code>)
-              </p>
-              <div className="grid grid-cols-2 gap-2">
-                {SEEDED_ACCOUNTS.map((acc) => (
-                  <Button
-                    key={acc.email}
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    onClick={() => fillCredentials(acc.email)}
-                  >
-                    {acc.label}
-                  </Button>
-                ))}
-              </div>
-            </div>
 
             <div className="text-center text-xs text-slate-500">
               Don&apos;t have an account?{' '}
