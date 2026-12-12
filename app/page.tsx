@@ -1,5 +1,6 @@
 'use client';
 
+import { useState } from 'react';
 import Link from 'next/link';
 import { useAuth, getHomeRouteForRole } from '@/lib/hooks/use-auth';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
@@ -49,14 +50,19 @@ const PORTAL_ROLES = [
 
 export default function LandingPage() {
   const { data: user } = useAuth();
+  const [showRolePortals, setShowRolePortals] = useState(false);
 
   return (
     <div className="min-h-[100dvh] w-full max-w-[100vw] overflow-x-hidden bg-slate-50 text-slate-900">
       <header className="bg-white/95 backdrop-blur-md border-b border-slate-200 px-[clamp(0.75rem,3vw,1.5rem)] py-[clamp(0.5rem,1.5vh,0.875rem)] flex items-center justify-between sticky top-0 z-20 w-full max-w-[100vw]">
         <div className="flex items-center gap-2">
-          <span className="text-xl font-bold text-emerald-600 tracking-tight flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setShowRolePortals((prev) => !prev)}
+            className="text-xl font-bold text-emerald-600 tracking-tight flex items-center gap-1.5 cursor-pointer"
+          >
             🐾 Petta
-          </span>
+          </button>
           <Badge variant="default" className="hidden sm:inline-flex">
             CS318 Working Prototype
           </Badge>
@@ -154,7 +160,7 @@ export default function LandingPage() {
         </section>
 
         {/* Role-Based Portals Directory (requires real login) */}
-        <section className="space-y-4">
+        <section className={showRolePortals ? 'space-y-4' : 'hidden'}>
           <div>
             <h2 className="text-xl font-bold text-slate-900">Role-Based Portals</h2>
             <p className="text-xs text-slate-500">
