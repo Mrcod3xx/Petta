@@ -1,0 +1,3 @@
+{
+  "install": "npm ci --no-audit --no-fund && (git rev-parse -q --verify refs/tags/heldout-scenarios-v1 >/dev/null 2>&1 || ! git cat-file -e 70c56163481a30b329082711858e3e896b3d6131 2>/dev/null || git tag heldout-scenarios-v1 70c56163481a30b329082711858e3e896b3d6131)"
+}
